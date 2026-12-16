@@ -221,11 +221,11 @@ impl Minimap {
                 ui.set_min_size(rect.size());
                 let painter = ui.painter();
                 painter.rect_filled(rect, 4.0, Color32::from_rgba_unmultiplied(16, 20, 28, 215));
-                painter.rect_stroke(rect, 4.0, Stroke::new(1.5, uistyle::BORDER), egui::StrokeKind::Inside);
+                painter.rect_stroke(rect, 4.0, Stroke::new(1.5_f32, uistyle::BORDER), egui::StrokeKind::Inside);
                 // Linha central indicadora
                 painter.line_segment(
                     [pos2(rect.center().x, rect.top() + 2.0), pos2(rect.center().x, rect.bottom() - 2.0)],
-                    Stroke::new(1.5, uistyle::ACCENT),
+                    Stroke::new(1.5_f32, uistyle::ACCENT),
                 );
 
                 let fwd_angle = cam_fwd_xz.x.atan2(cam_fwd_xz.z);
@@ -299,7 +299,7 @@ impl Minimap {
                     painter.add(egui::Shape::convex_polygon(
                         diamond,
                         Color32::from_rgb(70, 225, 255),
-                        Stroke::new(1.0, Color32::WHITE),
+                        Stroke::new(1.0_f32, Color32::WHITE),
                     ));
                     painter.text(
                         pos2(sx, rect.bottom() - 7.0),
@@ -435,7 +435,7 @@ impl Minimap {
                         painter.add(egui::Shape::convex_polygon(
                             diamond,
                             Color32::from_rgb(70, 225, 255),
-                            Stroke::new(1.0, Color32::WHITE),
+                            Stroke::new(1.0_f32, Color32::WHITE),
                         ));
                     }
                 }
@@ -449,10 +449,10 @@ impl Minimap {
                 painter.add(egui::Shape::convex_polygon(
                     vec![tip, left, right],
                     Color32::from_rgb(100, 200, 255),
-                    Stroke::new(1.0, Color32::WHITE),
+                    Stroke::new(1.0_f32, Color32::WHITE),
                 ));
 
-                painter.rect_stroke(inner, 4.0, Stroke::new(1.2, uistyle::BORDER), egui::StrokeKind::Inside);
+                painter.rect_stroke(inner, 4.0, Stroke::new(1.2_f32, uistyle::BORDER), egui::StrokeKind::Inside);
                 painter.text(
                     pos2(cx, inner.top() + 8.0),
                     egui::Align2::CENTER_CENTER,
@@ -623,7 +623,7 @@ impl Minimap {
                     for it in items {
                         if let Some(p) = world_to_map(it.position.x, it.position.z) {
                             painter.circle_filled(p, 4.0, Color32::from_rgb(72, 175, 255));
-                            painter.circle_stroke(p, 4.0, Stroke::new(1.0, Color32::WHITE));
+                            painter.circle_stroke(p, 4.0, Stroke::new(1.0_f32, Color32::WHITE));
                             if let Some(hp) = hover_pos {
                                 if hp.distance(p) <= hover_r {
                                     tooltip = Some(it.item_type.name().to_string());
@@ -676,7 +676,7 @@ impl Minimap {
                             painter.add(egui::Shape::convex_polygon(
                                 diamond,
                                 Color32::from_rgb(70, 225, 255),
-                                Stroke::new(1.4, Color32::WHITE),
+                                Stroke::new(1.4_f32, Color32::WHITE),
                             ));
                             if let Some(hp) = hover_pos {
                                 if hp.distance(p) <= hover_r + 2.0 {
@@ -695,7 +695,7 @@ impl Minimap {
                         painter.add(egui::Shape::convex_polygon(
                             vec![tip, left, right],
                             Color32::from_rgb(100, 200, 255),
-                            Stroke::new(1.4, Color32::WHITE),
+                            Stroke::new(1.4_f32, Color32::WHITE),
                         ));
                         if let Some(hp) = hover_pos {
                             if hp.distance(p) <= 11.0 {
@@ -737,7 +737,7 @@ impl Minimap {
                     painter.rect_stroke(
                         map_rect,
                         4.0,
-                        Stroke::new(1.5, uistyle::BORDER),
+                        Stroke::new(1.5_f32, uistyle::BORDER),
                         egui::StrokeKind::Inside,
                     );
 
@@ -747,7 +747,7 @@ impl Minimap {
                             EguiVec2::new((tip.len() as f32 * 8.0 + 18.0).max(90.0), 22.0),
                         );
                         painter.rect_filled(tip_rect, 4.0, Color32::from_rgba_unmultiplied(12, 16, 24, 240));
-                        painter.rect_stroke(tip_rect, 4.0, Stroke::new(1.0, uistyle::ACCENT), egui::StrokeKind::Inside);
+                        painter.rect_stroke(tip_rect, 4.0, Stroke::new(1.0_f32, uistyle::ACCENT), egui::StrokeKind::Inside);
                         painter.text(
                             tip_rect.center(),
                             egui::Align2::CENTER_CENTER,

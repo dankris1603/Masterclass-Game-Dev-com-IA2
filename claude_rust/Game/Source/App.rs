@@ -13,6 +13,7 @@ use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 use crate::asset_browser::AssetBrowser;
 use crate::audio_system::{AudioCue, AudioSystem};
+use crate::camera::FreeCamera;
 #[cfg(all(debug_assertions, feature = "dev-tools"))]
 use crate::dev_tools::DevToolsState;
 use crate::game_settings::GameSettings;
@@ -61,10 +62,12 @@ struct AppState {
     last_frame: Instant,
     level_editor: LevelEditor,
     asset_browser: AssetBrowser,
+    free_cam: FreeCamera,
     minimap: Minimap,
     editor_up: bool,
     editor_down: bool,
     editor_fast: bool,
+    free_cam_down: bool,
     #[cfg(all(debug_assertions, feature = "dev-tools"))]
     dev_tools: DevToolsState,
 }
@@ -199,10 +202,12 @@ impl ApplicationHandler for App {
             last_frame: Instant::now(),
             level_editor: LevelEditor::default(),
             asset_browser: AssetBrowser::default(),
+            free_cam: FreeCamera::default(),
             minimap,
             editor_up: false,
             editor_down: false,
             editor_fast: false,
+            free_cam_down: false,
             #[cfg(all(debug_assertions, feature = "dev-tools"))]
             dev_tools: DevToolsState::default(),
         });
@@ -226,6 +231,16 @@ impl ApplicationHandler for App {
                         dy as f32,
                         state.settings.mouse_sensitivity,
                     );
+                } else if state.free_cam.active && !state.level_editor.active {
+                    if state.cursor_locked
+                        || (state.asset_browser.open && state.asset_browser.left_mouse_held)
+                    {
+                        state.free_cam.rotate(
+                            dx as f32,
+                            dy as f32,
+                            state.settings.mouse_sensitivity,
+                        );
+                    }
                 } else if state.asset_browser.open
                     && !state.level_editor.active
                     && state.asset_browser.left_mouse_held
@@ -328,6 +343,13 @@ impl ApplicationHandler for App {
                             state.set_cursor_locked(!state.is_overlay_open());
                             return;
                         }
+                        KeyCode::F9 => {
+                            state.free_cam.toggle_from(&state.scene.camera);
+                            state.audio.play(AudioCue::UiClick);
+                            state.input.attack_held = false;
+                            state.set_cursor_locked(!state.is_overlay_open());
+                            return;
+                        }
                         _ => {}
                     }
                 }
@@ -419,7 +441,13 @@ impl ApplicationHandler for App {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 30.0,
                     };
-                    state.scene.camera.add_zoom(scroll_y);
+                    if state.free_cam.active && !state.level_editor.active {
+                        if !state.egui_ctx.is_pointer_over_area() {
+                            state.free_cam.add_speed(scroll_y);
+                        }
+                    } else {
+                        state.scene.camera.add_zoom(scroll_y);
+                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
@@ -431,6 +459,7 @@ impl ApplicationHandler for App {
                         KeyCode::KeyA => state.input.left = pressed,
                         KeyCode::KeyD => state.input.right = pressed,
                         KeyCode::Space => state.input.jump = pressed,
+                        KeyCode::KeyZ => state.free_cam_down = pressed,
                         KeyCode::KeyQ => {
                             state.editor_down = pressed;
                             if pressed
@@ -570,6 +599,23 @@ impl ApplicationHandler for App {
                             );
                             state.scene.update(dt, &InputState::default(), cpu_anim_culling);
                             state.level_editor.apply_continuous_brush(&mut state.scene, dt);
+                        } else if state.free_cam.active {
+                            let fwd = (state.input.forward as i32 - state.input.backward as i32) as f32;
+                            let right = (state.input.right as i32 - state.input.left as i32) as f32;
+                            let up_down = if state.asset_browser.open {
+                                (state.input.jump as i32 - state.free_cam_down as i32) as f32
+                            } else {
+                                ((state.input.jump || state.editor_up) as i32
+                                    - (state.free_cam_down || state.editor_down) as i32) as f32
+                            };
+                            state.free_cam.update(dt, fwd, right, up_down, state.editor_fast);
+                            state.scene.update(dt, &InputState::default(), cpu_anim_culling);
+                            if state.asset_browser.open {
+                                let vp = state
+                                    .free_cam
+                                    .view_proj_matrix(state.scene.camera.aspect_ratio);
+                                state.asset_browser.update_hover(&state.scene, vp);
+                            }
                         } else if state.asset_browser.open
                             && !state.inventory_open
                             && !state.minimap.is_open
@@ -737,9 +783,31 @@ impl ApplicationHandler for App {
                                 );
                                 let active_vp = if state.level_editor.active {
                                     state.level_editor.view_proj_matrix(state.scene.camera.aspect_ratio)
+                                } else if state.free_cam.active {
+                                    state.free_cam.view_proj_matrix(state.scene.camera.aspect_ratio)
                                 } else {
                                     state.scene.camera.view_proj_matrix()
                                 };
+                                if state.free_cam.active && !state.level_editor.active {
+                                    egui::Area::new(egui::Id::new("free_cam_banner"))
+                                        .anchor(Align2::CENTER_TOP, [0.0, 52.0])
+                                        .show(ctx, |ui| {
+                                            egui::Frame::new()
+                                                .fill(egui::Color32::from_rgba_unmultiplied(18, 22, 32, 200))
+                                                .corner_radius(6.0)
+                                                .inner_margin(egui::Margin::symmetric(12, 5))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "CÂMERA LIVRE (F9) | Vel: {:.0} m/s (Scroll) | WASD + Espaço/Z + Shift",
+                                                            state.free_cam.speed
+                                                        ))
+                                                        .size(12.0)
+                                                        .color(uistyle::ACCENT),
+                                                    );
+                                                });
+                                        });
+                                }
                                 state.asset_browser.draw_ui(
                                     ctx,
                                     &mut state.scene,
@@ -881,6 +949,15 @@ impl ApplicationHandler for App {
                                 .hover_hit
                                 .unwrap_or(state.level_editor.cam_pos + state.level_editor.forward() * 20.0);
                             Some((vp, state.level_editor.cam_pos, focus))
+                        } else if state.mode == AppMode::Playing && state.free_cam.active {
+                            let vp = state
+                                .free_cam
+                                .view_proj_matrix(state.scene.camera.aspect_ratio);
+                            let focus = state
+                                .asset_browser
+                                .hover_hit
+                                .unwrap_or(state.free_cam.pos + state.free_cam.forward() * 20.0);
+                            Some((vp, state.free_cam.pos, focus))
                         } else {
                             None
                         };

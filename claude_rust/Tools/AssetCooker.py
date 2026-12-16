@@ -932,6 +932,7 @@ def _village_material_layer(mat_name: str) -> tuple[int, list[float]]:
         "mi_vine": (8, [1.0, 1.0, 1.0]),
         "mi_windowglass": (9, [0.95, 0.96, 1.0]),
         "mi_metalornaments": (10, [1.0, 1.0, 1.0]),
+        "mauser_98k": (11, [1.0, 1.0, 1.0]),
     }
     if key in mapping:
         return mapping[key]
@@ -990,13 +991,18 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
         ("T_VineLeaf.png", (68, 128, 48, 255), 1.0),
         ("T_WindowGradient.png", (128, 168, 206, 255), 1.0),
         ("__metal_fallback__", (58, 62, 68, 255), 1.0),
+        ("__mauser_98k__", (120, 92, 66, 255), 1.0),
     ]
     tex_arr_dst = village_out / "textures.evtxarr1"
     tex_mtime = cooker_mtime
+    mauser_diff = assets_src / "Mauser_98K" / "Mauser98K_Diffuse_1K.png"
+    mauser_ao = assets_src / "Mauser_98K" / "Mauser98K_AO_1K.png"
     for fname, _, _ in tex_layers:
         p = tex_dir / fname
         if p.exists():
             tex_mtime = max(tex_mtime, p.stat().st_mtime)
+    if mauser_diff.exists():
+        tex_mtime = max(tex_mtime, mauser_diff.stat().st_mtime)
 
     if not tex_arr_dst.exists() or tex_arr_dst.stat().st_mtime < tex_mtime:
         layer_w, layer_h = 512, 512
@@ -1004,31 +1010,50 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
         arr_buf.extend(b"EVTXARR1")
         arr_buf.extend(struct.pack("<III", len(tex_layers), layer_w, layer_h))
         for fname, fallback_rgba, mul in tex_layers:
-            p = tex_dir / fname
-            if p.exists():
-                with Image.open(p) as im:
+            if fname == "__mauser_98k__" and mauser_diff.exists():
+                with Image.open(mauser_diff) as im:
                     im = im.convert("RGBA").resize((layer_w, layer_h), Image.Resampling.LANCZOS)
-                    if mul < 0.999:
-                        px = np.asarray(im, dtype=np.float32)
-                        px[:, :, :3] *= mul
-                        raw_bytes = np.clip(px, 0, 255).astype(np.uint8).tobytes()
-                    else:
-                        raw_bytes = im.tobytes()
+                    px = np.asarray(im, dtype=np.float32)
+                    if mauser_ao.exists():
+                        with Image.open(mauser_ao) as ao_im:
+                            ao_im = ao_im.convert("L").resize((layer_w, layer_h), Image.Resampling.LANCZOS)
+                            ao = np.asarray(ao_im, dtype=np.float32) / 255.0
+                            px[:, :, :3] *= (0.35 + 0.65 * ao[:, :, None])
+                    raw_bytes = np.clip(px, 0, 255).astype(np.uint8).tobytes()
             else:
-                raw_bytes = bytes(fallback_rgba) * (layer_w * layer_h)
+                p = tex_dir / fname
+                if p.exists():
+                    with Image.open(p) as im:
+                        im = im.convert("RGBA").resize((layer_w, layer_h), Image.Resampling.LANCZOS)
+                        if mul < 0.999:
+                            px = np.asarray(im, dtype=np.float32)
+                            px[:, :, :3] *= mul
+                            raw_bytes = np.clip(px, 0, 255).astype(np.uint8).tobytes()
+                        else:
+                            raw_bytes = im.tobytes()
+                else:
+                    raw_bytes = bytes(fallback_rgba) * (layer_w * layer_h)
             qoi_data = encode_qoi(raw_bytes, layer_w, layer_h)
             arr_buf.extend(struct.pack("<I", len(qoi_data)))
             arr_buf.extend(qoi_data)
         tex_arr_dst.write_bytes(bytes(arr_buf))
 
-    # 2) Cozinhar todas as peças FBX para EVTXMDL1
+    # 2) Cozinhar todas as peças FBX da vila + assets avulsos (ex: Mauser_98K) para EVTXMDL1
     cooked = 0
     catalog_lines = []
     flags = assimp_py.Process_Triangulate | assimp_py.Process_GenSmoothNormals
 
+    fbx_jobs = []
     for src in sorted(fbx_dir.glob("*.fbx")):
         slug = src.stem.lower()
         subcat, display_name = _village_subcat_and_name(src.stem)
+        fbx_jobs.append((src, slug, subcat, display_name, None))
+
+    mauser_fbx = assets_src / "Mauser_98K" / "Mauser_98K.fbx"
+    if mauser_fbx.exists():
+        fbx_jobs.append((mauser_fbx, "mauser_98k", "Props", "Mauser 98K", 1.12))
+
+    for src, slug, subcat, display_name, target_max_len in fbx_jobs:
         dst = village_out / f"{slug}.evtxmdl1"
         src_mtime = max(src.stat().st_mtime, cooker_mtime)
         need_cook = not dst.exists() or dst.stat().st_mtime < src_mtime
@@ -1053,7 +1078,7 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
                     if mesh.normals is not None and len(mesh.normals) == v_cnt
                     else np.tile([0.0, 0.0, 1.0], (v_cnt, 1)).astype(np.float32)
                 )
-                # Medieval Village MegaKit vem em Z-up e escala 1:1 em metros -> Y-up
+                # FBX em Z-up -> Y-up
                 pos = np.stack([raw_v[:, 0], raw_v[:, 2], -raw_v[:, 1]], axis=1)
                 norm = np.stack([raw_n[:, 0], raw_n[:, 2], -raw_n[:, 1]], axis=1)
 
@@ -1090,6 +1115,17 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
             uvs = np.vstack(all_uv)
             colors = np.vstack(all_col)
             layers = np.concatenate(all_layer)
+
+            if target_max_len is not None:
+                ext = positions.max(axis=0) - positions.min(axis=0)
+                max_ext = float(ext.max()) if ext.max() > 1e-4 else 1.0
+                scale = target_max_len / max_ext
+                positions *= scale
+                # Centraliza em X/Z e apoia a base em Y = 0
+                c_xz = (positions.min(axis=0) + positions.max(axis=0)) * 0.5
+                positions[:, 0] -= c_xz[0]
+                positions[:, 2] -= c_xz[2]
+                positions[:, 1] -= positions[:, 1].min()
 
             min_b = positions.min(axis=0)
             max_b = positions.max(axis=0)
