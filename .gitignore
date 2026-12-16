@@ -4,7 +4,7 @@ target/
 **/*.rs.bk
 
 # Build outputs (preserva pastas via .gitkeep)
-claude_rust/Build/**
+claude_rust/Build/**/*
 !claude_rust/Build/**/
 !claude_rust/Build/**/.gitkeep
 

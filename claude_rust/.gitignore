@@ -1,6 +1,7 @@
 # Rust / Cargo
 /Game/target/
-/Build/
+/Build/*
+!/Build/*/.gitkeep
 **/*.rs.bk
 
 # Python
