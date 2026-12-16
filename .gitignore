@@ -1,0 +1,23 @@
+# Rust / Cargo
+claude_rust/Game/target/
+target/
+**/*.rs.bk
+
+# Build outputs (preserva pastas via .gitkeep)
+claude_rust/Build/**
+!claude_rust/Build/**/
+!claude_rust/Build/**/.gitkeep
+
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Pacotes ZIP redundantes em Assets (excedem limite de 100 MB do GitHub)
+claude_rust/Game/Assets/**/*.zip
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.user
+*.suo

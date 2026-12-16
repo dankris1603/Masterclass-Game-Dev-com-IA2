@@ -1,0 +1,36 @@
+[package]
+name = "game"
+version = "0.1.0"
+edition = "2024"
+build = "build.rs"
+
+[[bin]]
+name = "game"
+path = "Source/Main.rs"
+
+[features]
+default = ["dev-tools"]
+dev-tools = []
+
+[profile.dev-opt]
+inherits = "dev"
+opt-level = 2
+debug = true
+
+[dependencies]
+winit = "0.30"
+wgpu = "24"
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = "0.31"
+rapier3d = "0.23"
+glam = "0.29"
+cpal = "0.15"
+qoi = "0.4"
+bytemuck = { version = "1.21", features = ["derive"] }
+rayon = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+bincode = "1.3"
+pollster = "0.4"
+log = "0.4"
+env_logger = "0.11"
