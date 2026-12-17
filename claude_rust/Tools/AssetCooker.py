@@ -1451,7 +1451,7 @@ def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
     pbr_out.mkdir(parents=True, exist_ok=True)
     tex_size = 1024
 
-    # Specs: (slug, display_name, collider_kind, fbx_path, target_max_len, albedo, normal, arm_or_tuple, disp_fallback)
+    # Specs: (slug, display_name, collider_kind, fbx_path, target_max_len, pre_transform, albedo, normal, arm_or_tuple, disp_fallback)
     specs = []
     mauser_dir = assets_src / "Mauser_98K"
     if (mauser_dir / "Mauser_98K.fbx").exists():
@@ -1461,6 +1461,7 @@ def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
             "box",
             mauser_dir / "Mauser_98K.fbx",
             1.12,
+            False,
             mauser_dir / "Mauser98K_Diffuse_1K.png",
             mauser_dir / "Mauser98K_Normal_1K.png",
             (
@@ -1478,17 +1479,36 @@ def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
             "trunk",
             tree_dir / "tree_small_02_4k.fbx",
             None,
+            False,
             tree_dir / "textures" / "tree_small_02_diff_4k.jpg",
             None,
             tree_dir / "textures" / "tree_small_02_arm_4k.jpg",
             tree_dir / "textures" / "tree_small_02_disp_4k.png",
         ))
+    sting_dir = assets_src / "sting-sword-lowpoly"
+    if (sting_dir / "Sting-Sword lowpoly.fbx").exists():
+        specs.append((
+            "sting_sword",
+            "Espada Sting (PBR)",
+            "box",
+            sting_dir / "Sting-Sword lowpoly.fbx",
+            1.05,
+            True,
+            sting_dir / "Textures" / "Sting_Base_Color.png",
+            sting_dir / "Textures" / "Sting_Normal.png",
+            (
+                sting_dir / "Textures" / "Sting_Mixed_AO.png",
+                sting_dir / "Textures" / "Sting_Roughness.png",
+                sting_dir / "Textures" / "Sting_Metallic.png",
+            ),
+            None,
+        ))
 
     cooked = 0
     catalog_lines = []
-    flags = assimp_py.Process_Triangulate | assimp_py.Process_GenSmoothNormals
+    base_flags = assimp_py.Process_Triangulate | assimp_py.Process_GenSmoothNormals
 
-    for slug, display_name, col_kind, fbx_path, target_len, diff_p, norm_p, arm_spec, disp_p in specs:
+    for slug, display_name, col_kind, fbx_path, target_len, pre_transform, diff_p, norm_p, arm_spec, disp_p in specs:
         mdl_dst = pbr_out / f"{slug}.evpbrm01"
         tex_dst = pbr_out / f"{slug}.evpbrt01"
         src_mtime = max(fbx_path.stat().st_mtime, cooker_mtime)
@@ -1547,7 +1567,8 @@ def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
             tex_dst.write_bytes(bytes(tbuf))
 
         if not mdl_dst.exists() or mdl_dst.stat().st_mtime < src_mtime:
-            scene = assimp_py.import_file(str(fbx_path), flags)
+            imp_flags = base_flags | (assimp_py.Process_PreTransformVertices if pre_transform else 0)
+            scene = assimp_py.import_file(str(fbx_path), imp_flags)
             all_pos, all_norm, all_uv, all_flags, all_idx = [], [], [], [], []
             v_off = 0
             for mesh in scene.meshes:
@@ -1560,8 +1581,12 @@ def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
                     if mesh.normals is not None and len(mesh.normals) == v_cnt
                     else np.tile([0.0, 0.0, 1.0], (v_cnt, 1)).astype(np.float32)
                 )
-                pos = np.stack([raw_v[:, 0], raw_v[:, 2], -raw_v[:, 1]], axis=1)
-                norm = np.stack([raw_n[:, 0], raw_n[:, 2], -raw_n[:, 1]], axis=1)
+                if pre_transform:
+                    pos = raw_v
+                    norm = raw_n
+                else:
+                    pos = np.stack([raw_v[:, 0], raw_v[:, 2], -raw_v[:, 1]], axis=1)
+                    norm = np.stack([raw_n[:, 0], raw_n[:, 2], -raw_n[:, 1]], axis=1)
                 uvs = np.zeros((v_cnt, 2), dtype=np.float32)
                 if getattr(mesh, "texcoords", None) and len(mesh.texcoords) > 0:
                     raw_uv = np.asarray(mesh.texcoords[0], dtype=np.float32).flatten()

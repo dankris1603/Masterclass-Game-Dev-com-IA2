@@ -445,7 +445,7 @@ impl ApplicationHandler for App {
                         if !state.egui_ctx.is_pointer_over_area() {
                             state.free_cam.add_speed(scroll_y);
                         }
-                    } else {
+                    } else if !state.egui_ctx.is_pointer_over_area() {
                         state.scene.camera.add_zoom(scroll_y);
                     }
                 }

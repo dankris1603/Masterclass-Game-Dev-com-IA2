@@ -122,6 +122,53 @@ impl AssetEntry {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewTexKind {
+    None,
+    Nature,
+    Village,
+    Char,
+    Pbr(usize),
+}
+
+struct MeshPreviewData {
+    verts: Vec<ThumbVertex>,
+    indices: Vec<u32>,
+    tex_kind: PreviewTexKind,
+    center: Vec3,
+    inv_scale: f32,
+}
+
+struct AssetInspector {
+    open: bool,
+    entry: AssetEntry,
+    yaw: f32,
+    pitch: f32,
+    target_zoom: f32,
+    smooth_zoom: f32,
+    auto_spin: bool,
+    dirty: bool,
+    mesh: Option<MeshPreviewData>,
+    texture: Option<TextureHandle>,
+}
+
+impl Default for AssetInspector {
+    fn default() -> Self {
+        Self {
+            open: false,
+            entry: AssetEntry::Nature(NatureKind::CommonTree1),
+            yaw: 0.58,
+            pitch: -0.34,
+            target_zoom: 1.0,
+            smooth_zoom: 1.0,
+            auto_spin: false,
+            dirty: false,
+            mesh: None,
+            texture: None,
+        }
+    }
+}
+
 pub struct AssetBrowser {
     pub open: bool,
     pub category: AssetCategory,
@@ -139,6 +186,7 @@ pub struct AssetBrowser {
     pub status_msg: String,
     pub status_timer: f32,
     thumbnails: HashMap<AssetEntry, TextureHandle>,
+    inspector: AssetInspector,
     rng: u32,
 }
 
@@ -161,6 +209,7 @@ impl Default for AssetBrowser {
             status_msg: String::new(),
             status_timer: 0.0,
             thumbnails: HashMap::new(),
+            inspector: AssetInspector::default(),
             rng: 24681357,
         }
     }
@@ -172,6 +221,7 @@ impl AssetBrowser {
         if !self.open {
             self.left_mouse_held = false;
             self.hover_hit = None;
+            self.inspector.open = false;
         }
     }
 
@@ -184,6 +234,33 @@ impl AssetBrowser {
         if self.status_timer > 0.0 {
             self.status_timer = (self.status_timer - dt).max(0.0);
         }
+        if self.inspector.open {
+            if self.inspector.auto_spin {
+                self.inspector.yaw = (self.inspector.yaw + dt * 0.65).rem_euclid(std::f32::consts::TAU);
+                self.inspector.dirty = true;
+            }
+            let diff = self.inspector.target_zoom - self.inspector.smooth_zoom;
+            if diff.abs() > 0.0005 {
+                let t = (dt * 7.5).min(1.0);
+                self.inspector.smooth_zoom += diff * t;
+                self.inspector.dirty = true;
+            } else if self.inspector.smooth_zoom != self.inspector.target_zoom {
+                self.inspector.smooth_zoom = self.inspector.target_zoom;
+                self.inspector.dirty = true;
+            }
+        }
+    }
+
+    fn open_inspector(&mut self, entry: AssetEntry, scene: &Scene) {
+        self.inspector.entry = entry;
+        self.inspector.open = true;
+        self.inspector.yaw = 0.58;
+        self.inspector.pitch = -0.34;
+        self.inspector.target_zoom = 1.0;
+        self.inspector.smooth_zoom = 1.0;
+        self.inspector.auto_spin = false;
+        self.inspector.mesh = extract_entry_mesh(entry, scene);
+        self.inspector.dirty = true;
     }
 
     fn next_rand(&mut self) -> f32 {
@@ -692,9 +769,9 @@ impl AssetBrowser {
                         });
 
                         let subtitle = if editor.active {
-                            "Clique no card para selecionar ou '+ Spawn'."
+                            "Clique: selecionar | Duplo clique: inspecionar 3D | '+ Spawn'"
                         } else {
-                            "WASD: Mover | LMB: Câmera | RMB: Inserir | Ctrl+RMB: Remover"
+                            "Duplo clique: inspecionar 3D | RMB: Inserir | Ctrl+RMB: Remover"
                         };
                         ui.label(RichText::new(subtitle).size(10.5).color(uistyle::TEXT_MUTED));
                         ui.add_space(6.0);
@@ -793,6 +870,7 @@ impl AssetBrowser {
 
                         let mut clicked_select: Option<AssetEntry> = None;
                         let mut clicked_spawn: Option<AssetEntry> = None;
+                        let mut clicked_inspect: Option<AssetEntry> = None;
 
                         egui::ScrollArea::vertical()
                             .max_height(386.0)
@@ -896,6 +974,8 @@ impl AssetBrowser {
 
                                             if btn_resp.clicked() {
                                                 clicked_spawn = Some(entry);
+                                            } else if resp.double_clicked() {
+                                                clicked_inspect = Some(entry);
                                             } else if resp.clicked() {
                                                 clicked_select = Some(entry);
                                             }
@@ -915,6 +995,14 @@ impl AssetBrowser {
                                     entry.display_name(scene)
                                 ));
                             }
+                            audio.play(AudioCue::UiClick);
+                        }
+                        if let Some(entry) = clicked_inspect {
+                            self.selected = entry;
+                            if editor.active {
+                                Self::select_in_editor(entry, editor, scene);
+                            }
+                            self.open_inspector(entry, scene);
                             audio.play(AudioCue::UiClick);
                         }
                         if let Some(entry) = clicked_spawn {
@@ -941,7 +1029,205 @@ impl AssetBrowser {
             self.open = false;
             self.left_mouse_held = false;
             self.hover_hit = None;
+            self.inspector.open = false;
+        } else if self.inspector.open {
+            self.draw_inspector_ui(ctx, scene, editor, ui_assets, audio);
         }
+    }
+
+    fn draw_inspector_ui(
+        &mut self,
+        ctx: &egui::Context,
+        scene: &mut Scene,
+        editor: &mut LevelEditor,
+        ui_assets: &UiAssets,
+        audio: &AudioSystem,
+    ) {
+        let mut win_open = self.inspector.open;
+        let entry = self.inspector.entry;
+        let title = entry.display_name(scene).to_string();
+        let tag = entry.category_tag(scene).to_string();
+        let accent = entry.accent_color();
+        let mut do_spawn = false;
+
+        egui::Window::new("asset_inspector_window")
+            .title_bar(false)
+            .collapsible(false)
+            .resizable(false)
+            .frame(egui::Frame::NONE)
+            .anchor(Align2::CENTER_CENTER, [-130.0, 0.0])
+            .fixed_size([452.0, 536.0])
+            .show(ctx, |ui| {
+                ui_assets.paint_panel(ui, ui.max_rect(), Color32::from_rgb(24, 30, 44));
+
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(16, 14))
+                    .show(ui, |ui| {
+                        // Header
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("[{}] {}", tag, title))
+                                    .size(16.0)
+                                    .strong()
+                                    .color(accent),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if Self::mini_btn(ui, [62.0, 24.0], "Fechar", false) {
+                                    win_open = false;
+                                    audio.play(AudioCue::UiClick);
+                                }
+                            });
+                        });
+
+                        if let Some(mesh) = &self.inspector.mesh {
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} vértices | {} triângulos",
+                                    mesh.verts.len(),
+                                    mesh.indices.len() / 3
+                                ))
+                                .size(11.0)
+                                .color(uistyle::TEXT_MUTED),
+                            );
+                        }
+                        ui.add_space(6.0);
+
+                        // Viewport 3D interativa
+                        let view_size = Vec2::new(420.0, 390.0);
+                        let (view_rect, resp) = ui.allocate_exact_size(view_size, Sense::click_and_drag());
+
+                        if resp.dragged() {
+                            let delta = resp.drag_delta();
+                            self.inspector.yaw =
+                                (self.inspector.yaw + delta.x * 0.011).rem_euclid(std::f32::consts::TAU);
+                            self.inspector.pitch =
+                                (self.inspector.pitch - delta.y * 0.011).clamp(-1.45, 1.45);
+                            self.inspector.auto_spin = false;
+                            self.inspector.dirty = true;
+                        }
+
+                        if resp.hovered() {
+                            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
+                            if scroll_y.abs() > 0.01 {
+                                let factor = (1.0 + scroll_y * 0.0018).clamp(0.86, 1.16);
+                                self.inspector.target_zoom =
+                                    (self.inspector.target_zoom * factor).clamp(0.45, 5.0);
+                            }
+                        }
+
+                        if self.inspector.dirty || self.inspector.texture.is_none() {
+                            let img = if let Some(mesh) = &self.inspector.mesh {
+                                let res = if mesh.indices.len() > 60_000 { 240 } else { 320 };
+                                rasterize_mesh(
+                                    mesh,
+                                    scene,
+                                    res,
+                                    res,
+                                    self.inspector.yaw,
+                                    self.inspector.pitch,
+                                    self.inspector.smooth_zoom,
+                                    true,
+                                )
+                            } else {
+                                fallback_badge(accent)
+                            };
+                            if let Some(tex) = &mut self.inspector.texture {
+                                tex.set(img, TextureOptions::LINEAR);
+                            } else {
+                                self.inspector.texture = Some(ctx.load_texture(
+                                    "asset_inspector_tex",
+                                    img,
+                                    TextureOptions::LINEAR,
+                                ));
+                            }
+                            self.inspector.dirty = false;
+                        }
+
+                        let p = ui.painter();
+                        p.rect_filled(view_rect, 6.0, Color32::from_rgb(16, 20, 30));
+                        if let Some(tex) = &self.inspector.texture {
+                            p.image(
+                                tex.id(),
+                                view_rect.shrink(2.0),
+                                Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                                Color32::WHITE,
+                            );
+                        }
+                        p.rect_stroke(
+                            view_rect,
+                            6.0,
+                            egui::Stroke::new(1.5_f32, Color32::from_rgb(88, 108, 140)),
+                            egui::StrokeKind::Inside,
+                        );
+                        p.text(
+                            Pos2::new(view_rect.center().x, view_rect.max.y - 10.0),
+                            Align2::CENTER_CENTER,
+                            "Arraste para girar 360°  |  Scroll para zoom suave",
+                            egui::FontId::proportional(10.5),
+                            Color32::from_rgba_unmultiplied(210, 222, 240, 190),
+                        );
+
+                        ui.add_space(8.0);
+
+                        // Controles de zoom fino
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Zoom:").size(11.5).color(uistyle::TEXT_MUTED));
+                            if Self::mini_btn(ui, [26.0, 22.0], "-", false) {
+                                self.inspector.target_zoom =
+                                    (self.inspector.target_zoom * 0.90).clamp(0.45, 5.0);
+                            }
+                            let slider = egui::Slider::new(&mut self.inspector.target_zoom, 0.45..=5.0)
+                                .show_value(false)
+                                .step_by(0.01);
+                            if ui.add_sized([220.0, 20.0], slider).changed() {
+                                self.inspector.dirty = true;
+                            }
+                            if Self::mini_btn(ui, [26.0, 22.0], "+", false) {
+                                self.inspector.target_zoom =
+                                    (self.inspector.target_zoom * 1.11).clamp(0.45, 5.0);
+                            }
+                            ui.label(
+                                RichText::new(format!("{:.0}%", self.inspector.smooth_zoom * 100.0))
+                                    .size(11.5)
+                                    .color(uistyle::TEXT_PRIMARY),
+                            );
+                        });
+
+                        ui.add_space(6.0);
+
+                        // Botões de ação
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if Self::mini_btn(ui, [96.0, 26.0], "Auto-girar", self.inspector.auto_spin) {
+                                self.inspector.auto_spin = !self.inspector.auto_spin;
+                                audio.play(AudioCue::UiClick);
+                            }
+                            if Self::mini_btn(ui, [96.0, 26.0], "Resetar vista", false) {
+                                self.inspector.yaw = 0.58;
+                                self.inspector.pitch = -0.34;
+                                self.inspector.target_zoom = 1.0;
+                                self.inspector.auto_spin = false;
+                                self.inspector.dirty = true;
+                                audio.play(AudioCue::UiClick);
+                            }
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if Self::mini_btn(ui, [120.0, 26.0], "+ Spawn na Cena", true) {
+                                    do_spawn = true;
+                                }
+                            });
+                        });
+                    });
+            });
+
+        if do_spawn {
+            self.selected = entry;
+            if editor.active {
+                Self::select_in_editor(entry, editor, scene);
+            }
+            let (pos, yaw) = self.compute_front_spawn_pos(scene, editor);
+            self.spawn_at(entry, pos, yaw, scene, audio);
+        }
+        self.inspector.open = win_open;
     }
 
     fn mini_btn(ui: &mut egui::Ui, size: [f32; 2], label: &str, active: bool) -> bool {
@@ -983,23 +1269,22 @@ struct ThumbVertex {
     tex_layer: Option<u32>,
 }
 
-fn render_entry_thumbnail(entry: AssetEntry, scene: &Scene) -> ColorImage {
+fn extract_entry_mesh(entry: AssetEntry, scene: &Scene) -> Option<MeshPreviewData> {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
-    let mut tex_arr: Option<&VillageTextureArray> = None;
-    let mut pbr_tex: Option<&PbrTextureSet> = None;
+    let mut tex_kind = PreviewTexKind::None;
 
     match entry {
         AssetEntry::Pbr(idx) => {
             if let Some(model) = scene.pbr_models.get(idx) {
                 collect_pbr_mesh(model, &mut verts, &mut indices);
-                pbr_tex = scene.pbr_textures.get(idx);
+                tex_kind = PreviewTexKind::Pbr(idx);
             }
         }
         AssetEntry::Nature(kind) => {
             if let Some(model) = TexturedModelAsset::load_rel(kind.asset_rel_path()) {
                 collect_textured_mesh(&model, &mut verts, &mut indices);
-                tex_arr = scene.nature_textures.as_ref();
+                tex_kind = PreviewTexKind::Nature;
             } else if let Some(model) = StaticModelAsset::load_rel(kind.asset_rel_path()) {
                 collect_static_mesh(&model, Vec3::ONE, &mut verts, &mut indices);
             }
@@ -1007,7 +1292,7 @@ fn render_entry_thumbnail(entry: AssetEntry, scene: &Scene) -> ColorImage {
         AssetEntry::Village(idx) => {
             if let Some(model) = scene.village_models.get(idx) {
                 collect_textured_mesh(model, &mut verts, &mut indices);
-                tex_arr = scene.village_textures.as_ref();
+                tex_kind = PreviewTexKind::Village;
             }
         }
         AssetEntry::Item(item) => {
@@ -1024,7 +1309,7 @@ fn render_entry_thumbnail(entry: AssetEntry, scene: &Scene) -> ColorImage {
                     EnemyArchetype::Spider | EnemyArchetype::BlackDragon => Vec3::ONE,
                 };
                 collect_character_mesh(ch, tint, &mut verts, &mut indices);
-                tex_arr = scene.char_textures.as_ref();
+                tex_kind = PreviewTexKind::Char;
             }
         }
         AssetEntry::Npc(kind) => {
@@ -1037,16 +1322,39 @@ fn render_entry_thumbnail(entry: AssetEntry, scene: &Scene) -> ColorImage {
                 let [r, g, b] = kind.outfit_color();
                 let tint = Vec3::new(0.55 + r * 0.65, 0.55 + g * 0.65, 0.55 + b * 0.65);
                 collect_character_mesh(ch, tint, &mut verts, &mut indices);
-                tex_arr = scene.char_textures.as_ref();
+                tex_kind = PreviewTexKind::Char;
             }
         }
     }
 
     if verts.is_empty() || indices.len() < 3 {
-        return fallback_badge(entry.accent_color());
+        return None;
     }
 
-    rasterize_mesh_thumbnail(&verts, &indices, tex_arr, pbr_tex)
+    let mut min_b = Vec3::splat(f32::INFINITY);
+    let mut max_b = Vec3::splat(f32::NEG_INFINITY);
+    for v in &verts {
+        min_b = min_b.min(v.pos);
+        max_b = max_b.max(v.pos);
+    }
+    let center = (min_b + max_b) * 0.5;
+    let extent = (max_b - min_b).max(Vec3::splat(0.001));
+    let inv_scale = 1.65 / extent.max_element();
+
+    Some(MeshPreviewData {
+        verts,
+        indices,
+        tex_kind,
+        center,
+        inv_scale,
+    })
+}
+
+fn render_entry_thumbnail(entry: AssetEntry, scene: &Scene) -> ColorImage {
+    let Some(mesh) = extract_entry_mesh(entry, scene) else {
+        return fallback_badge(entry.accent_color());
+    };
+    rasterize_mesh(&mesh, scene, 96, 96, 0.58, -0.34, 1.0, false)
 }
 
 fn collect_pbr_mesh(
@@ -1140,55 +1448,72 @@ fn fallback_badge(accent: Color32) -> ColorImage {
     }
 }
 
-fn rasterize_mesh_thumbnail(
-    verts: &[ThumbVertex],
-    indices: &[u32],
-    village_tex: Option<&VillageTextureArray>,
-    pbr_tex: Option<&PbrTextureSet>,
+fn rasterize_mesh(
+    mesh: &MeshPreviewData,
+    scene: &Scene,
+    w: usize,
+    h: usize,
+    yaw: f32,
+    pitch: f32,
+    zoom: f32,
+    high_quality: bool,
 ) -> ColorImage {
-    const W: usize = 96;
-    const H: usize = 96;
+    let village_tex: Option<&VillageTextureArray> = match mesh.tex_kind {
+        PreviewTexKind::Nature => scene.nature_textures.as_ref(),
+        PreviewTexKind::Village => scene.village_textures.as_ref(),
+        PreviewTexKind::Char => scene.char_textures.as_ref(),
+        PreviewTexKind::None | PreviewTexKind::Pbr(_) => None,
+    };
+    let pbr_tex: Option<&PbrTextureSet> = match mesh.tex_kind {
+        PreviewTexKind::Pbr(idx) => scene.pbr_textures.get(idx),
+        _ => None,
+    };
 
-    let mut min_b = Vec3::splat(f32::INFINITY);
-    let mut max_b = Vec3::splat(f32::NEG_INFINITY);
-    for v in verts {
-        min_b = min_b.min(v.pos);
-        max_b = max_b.max(v.pos);
-    }
-    let center = (min_b + max_b) * 0.5;
-    let extent = (max_b - min_b).max(Vec3::splat(0.001));
-    let inv_scale = 1.65 / extent.max_element();
+    let rot = Mat3::from_rotation_x(pitch) * Mat3::from_rotation_y(yaw);
+    let key_dir = Vec3::new(0.45, 0.80, 0.45).normalize();
+    let fill_dir = Vec3::new(-0.55, 0.25, -0.70).normalize();
+    let half_vec = (key_dir + Vec3::Z).normalize();
 
-    let rot = Mat3::from_rotation_x(-0.34) * Mat3::from_rotation_y(0.58);
-    let light_dir = Vec3::new(0.45, 0.80, 0.40).normalize();
-
-    let mut proj = Vec::with_capacity(verts.len());
-    for v in verts {
-        let p = rot * ((v.pos - center) * inv_scale);
-        let sx = (p.x * 0.5 + 0.5) * (W as f32);
-        let sy = (-p.y * 0.5 + 0.5) * (H as f32);
+    let mut proj = Vec::with_capacity(mesh.verts.len());
+    let scale = mesh.inv_scale * zoom;
+    for v in &mesh.verts {
+        let p = rot * ((v.pos - mesh.center) * scale);
+        // Perspectiva sutil no inspetor para profundidade realista sem distorcer
+        let persp = if high_quality {
+            let denom = (3.6 - p.z).max(0.35);
+            3.6 / denom
+        } else {
+            1.0
+        };
+        let sx = (p.x * persp * 0.5 + 0.5) * (w as f32);
+        let sy = (-p.y * persp * 0.5 + 0.5) * (h as f32);
         let n = (rot * v.normal).normalize_or_zero();
         proj.push((Vec3::new(sx, sy, p.z), n, v.uv, v.color, v.tex_layer));
     }
 
-    let mut pixels = Vec::with_capacity(W * H);
-    for y in 0..H {
-        let t = y as f32 / H as f32;
+    let mut pixels = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let t = y as f32 / h as f32;
         let bg = Color32::from_rgb(
             (18.0 + t * 12.0) as u8,
             (23.0 + t * 14.0) as u8,
             (34.0 + t * 18.0) as u8,
         );
-        for _ in 0..W {
+        for _ in 0..w {
             pixels.push(bg);
         }
     }
-    let mut zbuf = vec![f32::NEG_INFINITY; W * H];
+    let mut zbuf = vec![f32::NEG_INFINITY; w * h];
+    let z_clip = if high_quality { 3.25 } else { f32::INFINITY };
 
-    for tri in indices.chunks_exact(3) {
+    for tri in mesh.indices.chunks_exact(3) {
         let (p0, n0, uv0, c0, l0) = proj[tri[0] as usize];
         let (p1, n1, uv1, c1, _) = proj[tri[1] as usize];
         let (p2, n2, uv2, c2, _) = proj[tri[2] as usize];
+
+        if p0.z > z_clip || p1.z > z_clip || p2.z > z_clip {
+            continue;
+        }
 
         let area = (p1.x - p0.x) * (p2.y - p0.y) - (p1.y - p0.y) * (p2.x - p0.x);
         if area.abs() < 0.05 {
@@ -1197,9 +1522,12 @@ fn rasterize_mesh_thumbnail(
         let inv_area = 1.0 / area;
 
         let min_x = p0.x.min(p1.x).min(p2.x).floor().max(0.0) as usize;
-        let max_x = p0.x.max(p1.x).max(p2.x).ceil().min((W - 1) as f32) as usize;
+        let max_x = p0.x.max(p1.x).max(p2.x).ceil().min((w - 1) as f32) as usize;
         let min_y = p0.y.min(p1.y).min(p2.y).floor().max(0.0) as usize;
-        let max_y = p0.y.max(p1.y).max(p2.y).ceil().min((H - 1) as f32) as usize;
+        let max_y = p0.y.max(p1.y).max(p2.y).ceil().min((h - 1) as f32) as usize;
+        if min_x > max_x || min_y > max_y {
+            continue;
+        }
 
         for y in min_y..=max_y {
             for x in min_x..=max_x {
@@ -1215,7 +1543,7 @@ fn rasterize_mesh_thumbnail(
                 }
 
                 let z = w0 * p0.z + w1 * p1.z + w2 * p2.z;
-                let idx = y * W + x;
+                let idx = y * w + x;
                 if z <= zbuf[idx] {
                     continue;
                 }
@@ -1247,8 +1575,18 @@ fn rasterize_mesh_thumbnail(
 
                 zbuf[idx] = z;
                 let n = (n0 * w0 + n1 * w1 + n2 * w2).normalize_or_zero();
-                let ndotl = n.dot(light_dir).max(0.0);
-                let shade = 0.40 + 0.68 * ndotl;
+                let ndotl = n.dot(key_dir).max(0.0);
+                let shade = if high_quality {
+                    let fill = n.dot(fill_dir).max(0.0) * 0.28;
+                    let spec = if pbr_tex.is_some() {
+                        n.dot(half_vec).max(0.0).powi(24) * 0.25
+                    } else {
+                        0.0
+                    };
+                    0.34 + 0.68 * ndotl + fill + spec
+                } else {
+                    0.40 + 0.68 * ndotl
+                };
 
                 let r = (col.x * shade * 255.0).clamp(0.0, 255.0) as u8;
                 let g = (col.y * shade * 255.0).clamp(0.0, 255.0) as u8;
@@ -1259,7 +1597,7 @@ fn rasterize_mesh_thumbnail(
     }
 
     ColorImage {
-        size: [W, H],
+        size: [w, h],
         pixels,
     }
 }
