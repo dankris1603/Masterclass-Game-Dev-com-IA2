@@ -6,8 +6,9 @@ use std::path::Path;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Quat, Vec3};
 
-pub const MAX_BONES: usize = 128;
-const MAGIC_EVCH: &[u8; 8] = b"EVCH0001";
+pub const MAX_BONES: usize = 256;
+const MAGIC_EVCH_V1: &[u8; 8] = b"EVCH0001";
+const MAGIC_EVCH_V2: &[u8; 8] = b"EVCH0002";
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -17,6 +18,8 @@ pub struct SkinnedVertex {
     pub color: [f32; 3],
     pub joints: [u32; 4],
     pub weights: [f32; 4],
+    pub uv: [f32; 2],
+    pub tex_layer: u32,
 }
 
 pub struct BoneInfo {
@@ -92,9 +95,14 @@ impl CharacterAsset {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read character: {}", e))?;
         let mut r = ByteReader::new(&bytes);
-        if r.read_bytes(8)? != MAGIC_EVCH {
-            return Err("Invalid EVCH0001 header".to_string());
-        }
+        let magic = r.read_bytes(8)?;
+        let is_v2 = if magic == MAGIC_EVCH_V2 {
+            true
+        } else if magic == MAGIC_EVCH_V1 {
+            false
+        } else {
+            return Err("Invalid EVCH header".to_string());
+        };
 
         let num_verts = r.read_u32()? as usize;
         let num_indices = r.read_u32()? as usize;
@@ -103,12 +111,24 @@ impl CharacterAsset {
 
         let mut vertices = Vec::with_capacity(num_verts);
         for _ in 0..num_verts {
+            let position = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let normal = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let color = [r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let joints = [r.read_u32()?, r.read_u32()?, r.read_u32()?, r.read_u32()?];
+            let weights = [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?];
+            let (uv, tex_layer) = if is_v2 {
+                ([r.read_f32()?, r.read_f32()?], r.read_u32()?)
+            } else {
+                ([0.0, 0.0], u32::MAX)
+            };
             vertices.push(SkinnedVertex {
-                position: [r.read_f32()?, r.read_f32()?, r.read_f32()?],
-                normal: [r.read_f32()?, r.read_f32()?, r.read_f32()?],
-                color: [r.read_f32()?, r.read_f32()?, r.read_f32()?],
-                joints: [r.read_u32()?, r.read_u32()?, r.read_u32()?, r.read_u32()?],
-                weights: [r.read_f32()?, r.read_f32()?, r.read_f32()?, r.read_f32()?],
+                position,
+                normal,
+                color,
+                joints,
+                weights,
+                uv,
+                tex_layer,
             });
         }
 

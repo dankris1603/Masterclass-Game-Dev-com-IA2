@@ -15,11 +15,11 @@ struct SkinnedVertexInput {
 };
 
 struct InstanceInput {
-    @location(5) model_0: vec4<f32>,
-    @location(6) model_1: vec4<f32>,
-    @location(7) model_2: vec4<f32>,
-    @location(8) model_3: vec4<f32>,
-    @location(9) bone_base: u32,
+    @location(7) model_0: vec4<f32>,
+    @location(8) model_1: vec4<f32>,
+    @location(9) model_2: vec4<f32>,
+    @location(10) model_3: vec4<f32>,
+    @location(11) bone_base: u32,
 };
 
 @vertex

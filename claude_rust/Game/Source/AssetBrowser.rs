@@ -13,6 +13,7 @@ use crate::game_objects::nature_object::{NatureKind, NatureObject};
 use crate::game_objects::npc_object::{NPCObject, NpcKind};
 use crate::item::ItemType;
 use crate::level_editor::{EditorTool, LevelEditor};
+use crate::pbr_model_asset::{PbrModelAsset, PbrTextureSet};
 use crate::scene::Scene;
 use crate::static_model_asset::StaticModelAsset;
 use crate::textured_model_asset::{TexturedModelAsset, VillageTextureArray};
@@ -21,6 +22,7 @@ use crate::user_interface::{UiAssets, uistyle};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetCategory {
     All,
+    Pbr,
     Nature,
     Village,
     Enemies,
@@ -30,6 +32,7 @@ pub enum AssetCategory {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AssetEntry {
+    Pbr(usize),
     Nature(NatureKind),
     Village(usize),
     Enemy(EnemyArchetype),
@@ -40,6 +43,11 @@ pub enum AssetEntry {
 impl AssetEntry {
     pub fn display_name<'a>(self, scene: &'a Scene) -> &'a str {
         match self {
+            Self::Pbr(idx) => scene
+                .pbr_catalog
+                .get(idx)
+                .map(|m| m.display_name.as_str())
+                .unwrap_or("Asset PBR"),
             Self::Nature(k) => k.display_name(),
             Self::Village(idx) => scene
                 .village_catalog
@@ -49,6 +57,8 @@ impl AssetEntry {
             Self::Enemy(EnemyArchetype::Blob) => "Slime Rosa",
             Self::Enemy(EnemyArchetype::Flying) => "Dragão Jovem",
             Self::Enemy(EnemyArchetype::Big) => "Orc Guerreiro",
+            Self::Enemy(EnemyArchetype::Spider) => "Aranha Gigante",
+            Self::Enemy(EnemyArchetype::BlackDragon) => "Dragão Negro",
             Self::Item(it) => it.name(),
             Self::Npc(n) => n.default_name(),
         }
@@ -56,6 +66,7 @@ impl AssetEntry {
 
     pub fn category_tag<'a>(self, scene: &'a Scene) -> &'a str {
         match self {
+            Self::Pbr(_) => "PBR",
             Self::Nature(k) => {
                 if k.collider_shape().is_some() {
                     "PROP [COL]"
@@ -76,6 +87,7 @@ impl AssetEntry {
 
     pub fn accent_color(self) -> Color32 {
         match self {
+            Self::Pbr(_) => Color32::from_rgb(120, 224, 240),
             Self::Nature(k) => {
                 let [r, g, b] = k.preview_color();
                 Color32::from_rgb(r, g, b)
@@ -84,6 +96,8 @@ impl AssetEntry {
             Self::Enemy(EnemyArchetype::Blob) => Color32::from_rgb(205, 88, 148),
             Self::Enemy(EnemyArchetype::Flying) => Color32::from_rgb(195, 118, 52),
             Self::Enemy(EnemyArchetype::Big) => Color32::from_rgb(102, 165, 78),
+            Self::Enemy(EnemyArchetype::Spider) => Color32::from_rgb(92, 74, 64),
+            Self::Enemy(EnemyArchetype::BlackDragon) => Color32::from_rgb(64, 60, 74),
             Self::Item(it) => {
                 let [r, g, b] = it.color_rgb();
                 Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8)
@@ -98,6 +112,7 @@ impl AssetEntry {
     pub fn matches_category(self, cat: AssetCategory) -> bool {
         match cat {
             AssetCategory::All => true,
+            AssetCategory::Pbr => matches!(self, Self::Pbr(_)),
             AssetCategory::Nature => matches!(self, Self::Nature(_)),
             AssetCategory::Village => matches!(self, Self::Village(_)),
             AssetCategory::Enemies => matches!(self, Self::Enemy(_)),
@@ -182,7 +197,10 @@ impl AssetBrowser {
     }
 
     fn all_entries(scene: &Scene) -> Vec<AssetEntry> {
-        let mut list = Vec::with_capacity(34 + scene.village_catalog.len());
+        let mut list = Vec::with_capacity(34 + scene.pbr_catalog.len() + scene.village_catalog.len());
+        for i in 0..scene.pbr_catalog.len() {
+            list.push(AssetEntry::Pbr(i));
+        }
         for &k in &NatureKind::ALL {
             list.push(AssetEntry::Nature(k));
         }
@@ -192,6 +210,8 @@ impl AssetBrowser {
         list.push(AssetEntry::Enemy(EnemyArchetype::Blob));
         list.push(AssetEntry::Enemy(EnemyArchetype::Flying));
         list.push(AssetEntry::Enemy(EnemyArchetype::Big));
+        list.push(AssetEntry::Enemy(EnemyArchetype::Spider));
+        list.push(AssetEntry::Enemy(EnemyArchetype::BlackDragon));
         for it in [
             ItemType::HealthPotion,
             ItemType::IronSword,
@@ -281,6 +301,24 @@ impl AssetBrowser {
 
     fn try_remove_nearest(&mut self, hit: Vec3, scene: &mut Scene) -> bool {
         if let Some((idx, _)) = scene
+            .pbr_objects
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| Vec3::new(p.position.x - hit.x, 0.0, p.position.z - hit.z).length() <= 4.5)
+            .min_by(|(_, a), (_, b)| {
+                a.position
+                    .distance_squared(hit)
+                    .partial_cmp(&b.position.distance_squared(hit))
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+        {
+            let mut removed = scene.pbr_objects.remove(idx);
+            removed.despawn(&mut scene.physics);
+            self.set_status(&format!("Removido PBR: {}", removed.model_id));
+            return true;
+        }
+
+        if let Some((idx, _)) = scene
             .buildings
             .iter()
             .enumerate()
@@ -356,6 +394,13 @@ impl AssetBrowser {
         audio: &AudioSystem,
     ) {
         match entry {
+            AssetEntry::Pbr(idx) => {
+                let yaw = self.building_yaw_deg.to_radians();
+                if scene.spawn_pbr_object(idx, pos, yaw, self.spawn_scale) {
+                    let name = entry.display_name(scene).to_string();
+                    self.set_status(&format!("+ {} ({:.0}°) adicionado!", name, self.building_yaw_deg));
+                }
+            }
             AssetEntry::Nature(kind) => {
                 let yaw = self.next_rand() * std::f32::consts::TAU;
                 let mesh = if kind.is_rock() {
@@ -412,6 +457,24 @@ impl AssetBrowser {
                         20 + lvl * 5,
                         Some(ItemType::BattleAxe),
                     ),
+                    EnemyArchetype::Spider => (
+                        "Aranha Gigante",
+                        95.0 + lvl as f32 * 16.0,
+                        14.0 + lvl as f32 * 2.4,
+                        4.4,
+                        55.0 + lvl as f32 * 10.0,
+                        16 + lvl * 4,
+                        Some(ItemType::HealthPotion),
+                    ),
+                    EnemyArchetype::BlackDragon => (
+                        "Dragão Negro",
+                        220.0 + lvl as f32 * 28.0,
+                        24.0 + lvl as f32 * 3.5,
+                        5.0,
+                        150.0 + lvl as f32 * 18.0,
+                        45 + lvl * 8,
+                        Some(ItemType::RangerArmor),
+                    ),
                 };
                 let spawn_pos = pos + Vec3::Y * arch.y_offset();
                 scene.enemies.push(EnemyObject::spawn(
@@ -467,7 +530,7 @@ impl AssetBrowser {
                 editor.tool = EditorTool::Npcs;
                 editor.selected_npc = n;
             }
-            AssetEntry::Village(_) => {}
+            AssetEntry::Village(_) | AssetEntry::Pbr(_) => {}
         }
         editor.set_status(&format!("Selecionado: {}", entry.display_name(scene)));
     }
@@ -542,8 +605,8 @@ impl AssetBrowser {
             painter.add(egui::Shape::line(pts, egui::Stroke::new(2.2_f32, ring_col)));
         }
 
-        // Seta de direção para construções da vila
-        if matches!(self.selected, AssetEntry::Village(_)) && !self.ctrl_held {
+        // Seta de direção para construções da vila / PBR
+        if matches!(self.selected, AssetEntry::Village(_) | AssetEntry::Pbr(_)) && !self.ctrl_held {
             let yaw = self.building_yaw_deg.to_radians();
             let dir = Vec3::new(yaw.sin(), 0.0, yaw.cos()) * 1.8;
             if let (Some(a), Some(b)) = (project(hit + Vec3::Y * 0.15), project(hit + dir + Vec3::Y * 0.15)) {
@@ -555,7 +618,7 @@ impl AssetBrowser {
             painter.circle_filled(center_sp, 4.0, if self.ctrl_held { ring_col } else { uistyle::ACCENT });
             let label = if self.ctrl_held {
                 "Ctrl+RMB: Remover peça".to_string()
-            } else if matches!(self.selected, AssetEntry::Village(_)) {
+            } else if matches!(self.selected, AssetEntry::Village(_) | AssetEntry::Pbr(_)) {
                 format!("RMB: + {} [{:.0}°]", self.selected.display_name(scene), self.building_yaw_deg)
             } else {
                 format!("RMB: + {}", self.selected.display_name(scene))
@@ -641,6 +704,7 @@ impl AssetBrowser {
                             ui.spacing_mut().item_spacing.x = 3.0;
                             let cats = [
                                 (AssetCategory::All, "Todos"),
+                                (AssetCategory::Pbr, "PBR"),
                                 (AssetCategory::Village, "Vila"),
                                 (AssetCategory::Nature, "Natureza"),
                                 (AssetCategory::Enemies, "Mobs"),
@@ -648,7 +712,7 @@ impl AssetBrowser {
                                 (AssetCategory::Npcs, "NPCs"),
                             ];
                             for (cat, label) in cats {
-                                if Self::mini_btn(ui, [54.0, 24.0], label, self.category == cat) {
+                                if Self::mini_btn(ui, [46.0, 24.0], label, self.category == cat) {
                                     self.category = cat;
                                 }
                             }
@@ -922,16 +986,28 @@ struct ThumbVertex {
 fn render_entry_thumbnail(entry: AssetEntry, scene: &Scene) -> ColorImage {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
+    let mut tex_arr: Option<&VillageTextureArray> = None;
+    let mut pbr_tex: Option<&PbrTextureSet> = None;
 
     match entry {
+        AssetEntry::Pbr(idx) => {
+            if let Some(model) = scene.pbr_models.get(idx) {
+                collect_pbr_mesh(model, &mut verts, &mut indices);
+                pbr_tex = scene.pbr_textures.get(idx);
+            }
+        }
         AssetEntry::Nature(kind) => {
-            if let Some(model) = StaticModelAsset::load_rel(kind.asset_rel_path()) {
+            if let Some(model) = TexturedModelAsset::load_rel(kind.asset_rel_path()) {
+                collect_textured_mesh(&model, &mut verts, &mut indices);
+                tex_arr = scene.nature_textures.as_ref();
+            } else if let Some(model) = StaticModelAsset::load_rel(kind.asset_rel_path()) {
                 collect_static_mesh(&model, Vec3::ONE, &mut verts, &mut indices);
             }
         }
         AssetEntry::Village(idx) => {
             if let Some(model) = scene.village_models.get(idx) {
                 collect_textured_mesh(model, &mut verts, &mut indices);
+                tex_arr = scene.village_textures.as_ref();
             }
         }
         AssetEntry::Item(item) => {
@@ -945,8 +1021,10 @@ fn render_entry_thumbnail(entry: AssetEntry, scene: &Scene) -> ColorImage {
                     EnemyArchetype::Blob => Vec3::new(1.0, 0.75, 0.92),
                     EnemyArchetype::Flying => Vec3::new(1.0, 0.86, 0.72),
                     EnemyArchetype::Big => Vec3::new(0.85, 1.0, 0.80),
+                    EnemyArchetype::Spider | EnemyArchetype::BlackDragon => Vec3::ONE,
                 };
                 collect_character_mesh(ch, tint, &mut verts, &mut indices);
+                tex_arr = scene.char_textures.as_ref();
             }
         }
         AssetEntry::Npc(kind) => {
@@ -959,6 +1037,7 @@ fn render_entry_thumbnail(entry: AssetEntry, scene: &Scene) -> ColorImage {
                 let [r, g, b] = kind.outfit_color();
                 let tint = Vec3::new(0.55 + r * 0.65, 0.55 + g * 0.65, 0.55 + b * 0.65);
                 collect_character_mesh(ch, tint, &mut verts, &mut indices);
+                tex_arr = scene.char_textures.as_ref();
             }
         }
     }
@@ -967,7 +1046,25 @@ fn render_entry_thumbnail(entry: AssetEntry, scene: &Scene) -> ColorImage {
         return fallback_badge(entry.accent_color());
     }
 
-    rasterize_mesh_thumbnail(&verts, &indices, scene.village_textures.as_ref())
+    rasterize_mesh_thumbnail(&verts, &indices, tex_arr, pbr_tex)
+}
+
+fn collect_pbr_mesh(
+    model: &PbrModelAsset,
+    verts: &mut Vec<ThumbVertex>,
+    indices: &mut Vec<u32>,
+) {
+    verts.reserve(model.vertices.len());
+    for v in &model.vertices {
+        verts.push(ThumbVertex {
+            pos: Vec3::from_array(v.position),
+            normal: Vec3::from_array(v.normal).normalize_or_zero(),
+            uv: GlamVec2::from_array(v.uv),
+            color: Vec3::ONE,
+            tex_layer: Some(0),
+        });
+    }
+    indices.extend_from_slice(&model.indices);
 }
 
 fn collect_static_mesh(
@@ -996,12 +1093,13 @@ fn collect_textured_mesh(
 ) {
     verts.reserve(model.vertices.len());
     for v in &model.vertices {
+        let layer = v.tex_layer & 0xFFFF;
         verts.push(ThumbVertex {
             pos: Vec3::from_array(v.position),
             normal: Vec3::from_array(v.normal).normalize_or_zero(),
             uv: GlamVec2::from_array(v.uv),
             color: Vec3::from_array(v.color),
-            tex_layer: Some(v.tex_layer),
+            tex_layer: if layer < 1024 { Some(layer) } else { None },
         });
     }
     indices.extend_from_slice(&model.indices);
@@ -1015,12 +1113,13 @@ fn collect_character_mesh(
 ) {
     verts.reserve(ch.vertices.len());
     for v in &ch.vertices {
+        let layer = v.tex_layer & 0xFFFF;
         verts.push(ThumbVertex {
             pos: Vec3::from_array(v.position),
             normal: Vec3::from_array(v.normal).normalize_or_zero(),
-            uv: GlamVec2::ZERO,
+            uv: GlamVec2::from_array(v.uv),
             color: Vec3::from_array(v.color) * tint,
-            tex_layer: None,
+            tex_layer: if layer < 1024 { Some(layer) } else { None },
         });
     }
     indices.extend_from_slice(&ch.indices);
@@ -1045,6 +1144,7 @@ fn rasterize_mesh_thumbnail(
     verts: &[ThumbVertex],
     indices: &[u32],
     village_tex: Option<&VillageTextureArray>,
+    pbr_tex: Option<&PbrTextureSet>,
 ) -> ColorImage {
     const W: usize = 96;
     const H: usize = 96;
@@ -1121,7 +1221,18 @@ fn rasterize_mesh_thumbnail(
                 }
 
                 let mut col = c0 * w0 + c1 * w1 + c2 * w2;
-                if let (Some(layer), Some(arr)) = (l0, village_tex) {
+                if let Some(pts) = pbr_tex {
+                    let uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
+                    let rgba = pts.sample_albedo(uv.x, uv.y);
+                    if rgba[3] < 90 {
+                        continue;
+                    }
+                    col *= Vec3::new(
+                        rgba[0] as f32 / 255.0,
+                        rgba[1] as f32 / 255.0,
+                        rgba[2] as f32 / 255.0,
+                    );
+                } else if let (Some(layer), Some(arr)) = (l0, village_tex) {
                     let uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
                     let rgba = arr.sample_rgba(layer, uv.x, uv.y);
                     if rgba[3] < 90 {

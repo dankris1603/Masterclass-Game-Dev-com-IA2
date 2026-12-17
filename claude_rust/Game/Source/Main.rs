@@ -25,6 +25,8 @@ mod main_menu_scene;
 mod menu_action;
 #[path = "Minimap.rs"]
 mod minimap;
+#[path = "PbrModelAsset.rs"]
+mod pbr_model_asset;
 #[path = "PhysicsLayers.rs"]
 mod physics_layers;
 #[path = "RenderCulling.rs"]

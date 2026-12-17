@@ -90,6 +90,8 @@ impl QuestData {
             EnemyArchetype::Blob => "Slimes",
             EnemyArchetype::Flying => "Dragoes",
             EnemyArchetype::Big => "Orcs",
+            EnemyArchetype::Spider => "Aranhas",
+            EnemyArchetype::BlackDragon => "Dragoes Negros",
         }
     }
 }

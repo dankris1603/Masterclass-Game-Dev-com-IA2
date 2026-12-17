@@ -11,6 +11,8 @@ struct SceneUniform {
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 
 @group(1) @binding(0) var<storage, read> all_bones: array<mat4x4<f32>>;
+@group(2) @binding(0) var char_textures: texture_2d_array<f32>;
+@group(2) @binding(1) var char_sampler: sampler;
 
 struct SkinnedVertexInput {
     @location(0) position: vec3<f32>,
@@ -18,14 +20,16 @@ struct SkinnedVertexInput {
     @location(2) color: vec3<f32>,
     @location(3) joints: vec4<u32>,
     @location(4) weights: vec4<f32>,
+    @location(5) uv: vec2<f32>,
+    @location(6) tex_layer: u32,
 };
 
 struct InstanceInput {
-    @location(5) model_0: vec4<f32>,
-    @location(6) model_1: vec4<f32>,
-    @location(7) model_2: vec4<f32>,
-    @location(8) model_3: vec4<f32>,
-    @location(9) bone_base: u32,
+    @location(7) model_0: vec4<f32>,
+    @location(8) model_1: vec4<f32>,
+    @location(9) model_2: vec4<f32>,
+    @location(10) model_3: vec4<f32>,
+    @location(11) bone_base: u32,
 };
 
 struct VertexOutput {
@@ -33,6 +37,8 @@ struct VertexOutput {
     @location(0) world_normal: vec3<f32>,
     @location(1) color: vec3<f32>,
     @location(2) world_pos: vec3<f32>,
+    @location(3) uv: vec2<f32>,
+    @location(4) @interpolate(flat) tex_layer: u32,
 };
 
 @vertex
@@ -60,6 +66,8 @@ fn vs_main(in: SkinnedVertexInput, inst: InstanceInput) -> VertexOutput {
     out.world_normal = normalize((model_mat * vec4<f32>(local_norm, 0.0)).xyz);
     out.color = in.color;
     out.world_pos = world_pos.xyz;
+    out.uv = in.uv;
+    out.tex_layer = in.tex_layer;
     return out;
 }
 
@@ -115,6 +123,15 @@ fn sample_shadow(world_pos: vec3<f32>, ndotl: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    var base_col = in.color;
+    if (in.tex_layer < 1024u) {
+        let tex = textureSample(char_textures, char_sampler, in.uv, i32(in.tex_layer));
+        if (tex.a < 0.25) {
+            discard;
+        }
+        base_col = tex.rgb * in.color;
+    }
+
     let n = normalize(in.world_normal);
     let l = normalize(-scene.light_dir.xyz);
     let ndotl = max(dot(n, l), 0.0);
@@ -125,5 +142,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sun_color = vec3<f32>(1.25, 1.18, 1.05);
     let lit = ambient + sun_color * ndotl * shadow;
 
-    return vec4<f32>(in.color * lit, 1.0);
+    return vec4<f32>(base_col * lit, 1.0);
 }

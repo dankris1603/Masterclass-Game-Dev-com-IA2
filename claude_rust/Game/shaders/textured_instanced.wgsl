@@ -45,14 +45,25 @@ fn vs_main(in: VertexInput, inst: InstanceInput) -> VertexOutput {
         inst.model_2,
         inst.model_3,
     );
-    let world_pos = model_mat * vec4<f32>(in.position, 1.0);
+    var world_pos = model_mat * vec4<f32>(in.position, 1.0);
+    let is_foliage = (in.tex_layer & 65536u) != 0u;
+    let h = max(in.position.y, 0.0);
+    if (is_foliage && h > 0.08) {
+        let time = scene.camera_pos.w;
+        let orig = inst.model_3.xyz;
+        let sway = sin(time * 1.8 + orig.x * 0.35 + orig.z * 0.30) * 0.030 * min(h, 2.2);
+        let flutter = sin(time * 2.5 + orig.x * 1.1 + in.position.x * 1.4 + in.position.z * 1.4) * 0.025;
+        let offset = sway + flutter;
+        world_pos.x += offset;
+        world_pos.z += offset * 0.55;
+    }
     var out: VertexOutput;
     out.clip_position = scene.view_proj * world_pos;
     out.world_normal = normalize((model_mat * vec4<f32>(in.normal, 0.0)).xyz);
     out.uv = in.uv;
     out.color = in.color;
     out.world_pos = world_pos.xyz;
-    out.tex_layer = in.tex_layer;
+    out.tex_layer = in.tex_layer & 65535u;
     return out;
 }
 
@@ -108,9 +119,13 @@ fn sample_shadow(world_pos: vec3<f32>, ndotl: f32) -> f32 {
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let tex = textureSample(village_textures, village_sampler, in.uv, i32(in.tex_layer));
-    if (tex.a < 0.35) {
-        discard;
+    var base_col = in.color;
+    if (in.tex_layer < 1024u) {
+        let tex = textureSample(village_textures, village_sampler, in.uv, i32(in.tex_layer));
+        if (tex.a < 0.35) {
+            discard;
+        }
+        base_col = tex.rgb * in.color;
     }
 
     let n = normalize(in.world_normal);
@@ -123,5 +138,5 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let sun_color = vec3<f32>(1.25, 1.18, 1.05);
     let lit = ambient + sun_color * ndotl * shadow;
 
-    return vec4<f32>(tex.rgb * in.color * lit, 1.0);
+    return vec4<f32>(base_col * lit, 1.0);
 }

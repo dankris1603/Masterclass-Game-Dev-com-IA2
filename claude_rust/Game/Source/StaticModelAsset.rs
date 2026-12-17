@@ -23,6 +23,22 @@ pub struct StaticModelAsset {
 impl StaticModelAsset {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read static model: {}", e))?;
+        if bytes.len() >= 32 && &bytes[0..8] == b"EVTXMDL1" {
+            let tm = crate::textured_model_asset::TexturedModelAsset::from_bytes(&bytes)?;
+            let vertices = tm
+                .vertices
+                .into_iter()
+                .map(|v| StaticVertex {
+                    position: v.position,
+                    normal: v.normal,
+                    color: [v.color[0] * 0.35, v.color[1] * 0.58, v.color[2] * 0.22],
+                })
+                .collect();
+            return Ok(Self {
+                vertices,
+                indices: tm.indices,
+            });
+        }
         if bytes.len() < 16 || &bytes[0..8] != b"EVSTMDL1" {
             return Err("Invalid EVSTMDL1 header".to_string());
         }

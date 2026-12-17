@@ -9,6 +9,7 @@ use crate::audio_system::AudioCue;
 use crate::camera::Camera;
 use crate::character_asset::{CharacterAsset, MAX_BONES};
 use crate::game_objects::building_object::BuildingObject;
+use crate::game_objects::pbr_object::PbrObject;
 use crate::game_objects::enemy_object::{EnemyArchetype, EnemyClipSet, EnemyConfig, EnemyObject};
 use crate::game_objects::item_object::ItemObject;
 use crate::game_objects::nature_object::{NatureKind, NatureObject};
@@ -17,6 +18,7 @@ use crate::game_objects::player_object::{PlayerAnimState, PlayerObject};
 use crate::game_objects::prop_object::PropObject;
 use crate::game_objects::terrain_object::TerrainObject;
 use crate::item::ItemType;
+use crate::pbr_model_asset::{PbrAssetMeta, PbrModelAsset, PbrTextureSet};
 use crate::physics_layers::PhysicsWorld;
 use crate::static_model_asset::StaticModelAsset;
 use crate::textured_model_asset::{TexturedModelAsset, VillageAssetMeta, VillageTextureArray};
@@ -53,9 +55,15 @@ pub struct Scene {
     pub enemies: Vec<EnemyObject>,
     pub nature_objects: Vec<NatureObject>,
     pub buildings: Vec<BuildingObject>,
+    pub pbr_objects: Vec<PbrObject>,
+    pub pbr_catalog: Vec<PbrAssetMeta>,
+    pub pbr_models: Vec<PbrModelAsset>,
+    pub pbr_textures: Vec<PbrTextureSet>,
     pub village_catalog: Vec<VillageAssetMeta>,
     pub village_models: Vec<TexturedModelAsset>,
     pub village_textures: Option<VillageTextureArray>,
+    pub nature_textures: Option<VillageTextureArray>,
+    pub char_textures: Option<VillageTextureArray>,
     pub prop_objects: Vec<PropObject>,
     pub npcs: Vec<NPCObject>,
     pub active_quest: Option<QuestData>,
@@ -65,8 +73,8 @@ pub struct Scene {
     pub npc_female_asset: Option<CharacterAsset>,
     pub bone_matrices: [Mat4; MAX_BONES],
     pub right_hand_local: Option<Mat4>,
-    pub enemy_assets: [Option<CharacterAsset>; 3],
-    pub enemy_clips: [Option<EnemyClipSet>; 3],
+    pub enemy_assets: [Option<CharacterAsset>; 5],
+    pub enemy_clips: [Option<EnemyClipSet>; 5],
     clip_idle: Option<usize>,
     female_clip_idle: Option<usize>,
     clip_walk: Option<usize>,
@@ -122,11 +130,15 @@ impl Scene {
             Self::try_load_character_asset(EnemyArchetype::Blob.filename()),
             Self::try_load_character_asset(EnemyArchetype::Flying.filename()),
             Self::try_load_character_asset(EnemyArchetype::Big.filename()),
+            Self::try_load_character_asset(EnemyArchetype::Spider.filename()),
+            Self::try_load_character_asset(EnemyArchetype::BlackDragon.filename()),
         ];
         let enemy_clips = [
             enemy_assets[0].as_ref().map(EnemyClipSet::from_asset),
             enemy_assets[1].as_ref().map(EnemyClipSet::from_asset),
             enemy_assets[2].as_ref().map(EnemyClipSet::from_asset),
+            enemy_assets[3].as_ref().map(EnemyClipSet::from_asset),
+            enemy_assets[4].as_ref().map(EnemyClipSet::from_asset),
         ];
 
         let enemy_configs = [
@@ -137,6 +149,9 @@ impl Scene {
             (EnemyArchetype::Flying, "Dragão Alado", 4, 100.0, 15.0, 4.8, 1.00, 60.0, 18, Some(ItemType::HealthPotion), 18.0, 15.0),
             (EnemyArchetype::Big, "Orc Guerreiro", 4, 120.0, 16.0, 3.8, 0.80, 75.0, 22, Some(ItemType::BattleAxe), -18.0, 14.0),
             (EnemyArchetype::Big, "Orc Chefe", 6, 175.0, 22.0, 4.1, 1.00, 120.0, 40, Some(ItemType::RangerArmor), 4.0, 22.0),
+            (EnemyArchetype::Spider, "Aranha Gigante", 3, 95.0, 14.0, 4.4, 0.85, 55.0, 16, Some(ItemType::HealthPotion), 14.0, 4.0),
+            (EnemyArchetype::Spider, "Aranha Sombria", 5, 135.0, 18.0, 4.7, 1.00, 80.0, 24, Some(ItemType::IronSword), -12.0, -4.0),
+            (EnemyArchetype::BlackDragon, "Dragão Negro", 8, 260.0, 28.0, 5.0, 1.00, 180.0, 60, Some(ItemType::RangerArmor), 20.0, -18.0),
         ];
 
         let enemies = enemy_configs
@@ -167,7 +182,11 @@ impl Scene {
 
         let nature_objects = Self::populate_nature(&mut physics);
         let (village_catalog, village_models) = TexturedModelAsset::load_village_catalog();
+        let (pbr_catalog, pbr_models, pbr_textures) = PbrModelAsset::load_pbr_catalog();
+        let pbr_objects = Vec::new();
         let village_textures = VillageTextureArray::load_default();
+        let nature_textures = VillageTextureArray::load_rel("nature/textures.evtxarr1");
+        let char_textures = VillageTextureArray::load_rel("characters/textures.evtxarr1");
         let buildings = Vec::new();
         let prop_objects = Vec::new();
         let npcs = Self::default_npcs(&terrain, &mut physics);
@@ -181,9 +200,15 @@ impl Scene {
             enemies,
             nature_objects,
             buildings,
+            pbr_objects,
+            pbr_catalog,
+            pbr_models,
+            pbr_textures,
             village_catalog,
             village_models,
             village_textures,
+            nature_textures,
+            char_textures,
             prop_objects,
             npcs,
             active_quest: None,
@@ -264,6 +289,27 @@ impl Scene {
         }
     }
 
+    pub fn find_pbr_model_index(&self, slug: &str) -> Option<usize> {
+        self.pbr_catalog.iter().position(|m| m.slug == slug)
+    }
+
+    pub fn spawn_pbr_object(&mut self, model_index: usize, pos: Vec3, yaw: f32, scale: f32) -> bool {
+        let Some(meta) = self.pbr_catalog.get(model_index) else {
+            return false;
+        };
+        let mesh = self.pbr_models.get(model_index);
+        self.pbr_objects.push(PbrObject::spawn(
+            meta,
+            model_index,
+            pos,
+            yaw,
+            scale,
+            mesh,
+            &mut self.physics,
+        ));
+        true
+    }
+
     pub fn find_village_model_index(&self, slug: &str) -> Option<usize> {
         self.village_catalog.iter().position(|m| m.slug == slug)
     }
@@ -331,6 +377,7 @@ impl Scene {
             EnemyArchetype::Blob,
             EnemyArchetype::Flying,
             EnemyArchetype::Big,
+            EnemyArchetype::Spider,
         ];
         let target_archetype = cats[((seed >> 16) as usize) % cats.len()];
         let required_kills = 3 + (((seed >> 24) as u32) % 5);
@@ -881,6 +928,8 @@ impl Scene {
             }
         }
 
+        self.resolve_enemy_separation(p_pos_now, p_alive);
+
         if self.player.level > prev_level {
             self.pending_audio.push(AudioCue::LevelUp);
         }
@@ -903,6 +952,127 @@ impl Scene {
 
         self.camera.target = target;
         self.camera.position = target + dir * hit_dist;
+    }
+
+    fn resolve_enemy_separation(&mut self, player_pos: Vec3, player_alive: bool) {
+        let count = self.enemies.len();
+        if count == 0 {
+            return;
+        }
+        const GRID_DIM: usize = 64;
+        const CELL_SIZE: f32 = 2.0;
+        const HALF_WORLD: f32 = 64.0;
+
+        let mut head = [-1_i32; GRID_DIM * GRID_DIM];
+        let mut next = vec![-1_i32; count];
+
+        let cell_coord = |v: f32| -> usize {
+            (((v + HALF_WORLD) / CELL_SIZE).floor() as i32).clamp(0, (GRID_DIM as i32) - 1) as usize
+        };
+
+        for (i, e) in self.enemies.iter().enumerate() {
+            if !e.is_alive() {
+                continue;
+            }
+            let cx = cell_coord(e.position.x);
+            let cz = cell_coord(e.position.z);
+            let cell = cz * GRID_DIM + cx;
+            next[i] = head[cell];
+            head[cell] = i as i32;
+        }
+
+        let player_r = 0.55_f32;
+        let max_bound = self.terrain.half_extent - 2.0;
+        let mut moved = vec![false; count];
+
+        for i in 0..count {
+            if !self.enemies[i].is_alive() {
+                continue;
+            }
+            let pos_i = self.enemies[i].position;
+            let r_i = self.enemies[i].archetype.body_radius();
+            let cx = cell_coord(pos_i.x) as i32;
+            let cz = cell_coord(pos_i.z) as i32;
+
+            for dz in -1..=1 {
+                let nz = cz + dz;
+                if nz < 0 || nz >= GRID_DIM as i32 {
+                    continue;
+                }
+                for dx in -1..=1 {
+                    let nx = cx + dx;
+                    if nx < 0 || nx >= GRID_DIM as i32 {
+                        continue;
+                    }
+                    let mut j_opt = head[(nz as usize) * GRID_DIM + (nx as usize)];
+                    while j_opt >= 0 {
+                        let j = j_opt as usize;
+                        j_opt = next[j];
+                        if j <= i {
+                            continue;
+                        }
+                        let pos_j = self.enemies[j].position;
+                        let r_j = self.enemies[j].archetype.body_radius();
+                        let min_d = r_i + r_j;
+                        let vx = pos_j.x - self.enemies[i].position.x;
+                        let vz = pos_j.z - self.enemies[i].position.z;
+                        let d2 = vx * vx + vz * vz;
+                        if d2 < min_d * min_d {
+                            let (nx_d, nz_d, dist) = if d2 > 1e-5 {
+                                let d = d2.sqrt();
+                                (vx / d, vz / d, d)
+                            } else {
+                                let ang = (i as f32) * 2.39996;
+                                (ang.cos(), ang.sin(), 0.0)
+                            };
+                            let overlap = min_d - dist;
+                            if overlap > 0.04 {
+                                let push = (overlap * 0.20).min(0.07);
+                                self.enemies[i].position.x -= nx_d * push;
+                                self.enemies[i].position.z -= nz_d * push;
+                                self.enemies[j].position.x += nx_d * push;
+                                self.enemies[j].position.z += nz_d * push;
+                                moved[i] = true;
+                                moved[j] = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if player_alive {
+                let vx = self.enemies[i].position.x - player_pos.x;
+                let vz = self.enemies[i].position.z - player_pos.z;
+                let min_d = r_i + player_r;
+                let d2 = vx * vx + vz * vz;
+                if d2 < min_d * min_d {
+                    let (nx_d, nz_d, dist) = if d2 > 1e-5 {
+                        let d = d2.sqrt();
+                        (vx / d, vz / d, d)
+                    } else {
+                        (1.0, 0.0, 0.0)
+                    };
+                    let overlap = min_d - dist;
+                    if overlap > 0.03 {
+                        let push = (overlap * 0.35).min(0.12);
+                        self.enemies[i].position.x += nx_d * push;
+                        self.enemies[i].position.z += nz_d * push;
+                        moved[i] = true;
+                    }
+                }
+            }
+        }
+
+        for i in 0..count {
+            if moved[i] {
+                let x = self.enemies[i].position.x.clamp(-max_bound, max_bound);
+                let z = self.enemies[i].position.z.clamp(-max_bound, max_bound);
+                self.enemies[i].position.x = x;
+                self.enemies[i].position.z = z;
+                self.enemies[i].position.y =
+                    self.terrain.sample_height(x, z) + self.enemies[i].archetype.y_offset();
+            }
+        }
     }
 
     pub fn player_model_matrix(&self) -> Mat4 {

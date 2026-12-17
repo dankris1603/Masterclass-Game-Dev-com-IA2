@@ -163,14 +163,23 @@ def _find_texture_file(tex_ref: str, search_roots: list[Path]) -> Path | None:
     if not name:
         return None
     target_lower = name.lower()
+    has_ext = "." in target_lower
     for root in search_roots:
         if not root.exists():
             continue
         direct = root / name
         if direct.exists():
             return direct
+        if not has_ext:
+            for ext in (".png", ".jpg", ".jpeg", ".tga"):
+                cand = root / f"{name}{ext}"
+                if cand.exists():
+                    return cand
         for p in root.rglob("*"):
-            if p.is_file() and p.name.lower() == target_lower:
+            if p.is_file() and (
+                p.name.lower() == target_lower
+                or (not has_ext and p.stem.lower() == target_lower and p.suffix.lower() in (".png", ".jpg", ".jpeg"))
+            ):
                 return p
     return None
 
@@ -200,7 +209,52 @@ def _load_texture_rgba(tex_path: Path | None, tex_cache: dict[Path, tuple | None
         return None
 
 
-def _sample_mesh_colors(scene, mesh, v_count: int, search_roots: list[Path], tex_cache: dict):
+def _register_tex_layer(tex_path: Path | None, registry: list[Path], path_to_idx: dict[Path, int]) -> int:
+    if tex_path is None or not tex_path.exists():
+        return 0xFFFFFFFF
+    resolved = tex_path.resolve()
+    if resolved in path_to_idx:
+        return path_to_idx[resolved]
+    idx = len(registry)
+    registry.append(resolved)
+    path_to_idx[resolved] = idx
+    return idx
+
+
+def _write_evtxarr1(dst_path: Path, tex_paths: list[Path], layer_w: int = 512, layer_h: int = 512) -> None:
+    try:
+        from PIL import Image
+    except ImportError:
+        return
+    arr_buf = bytearray()
+    arr_buf.extend(b"EVTXARR1")
+    num_layers = max(1, len(tex_paths))
+    arr_buf.extend(struct.pack("<III", num_layers, layer_w, layer_h))
+    if not tex_paths:
+        raw_bytes = bytes((220, 220, 220, 255)) * (layer_w * layer_h)
+        qoi_data = encode_qoi(raw_bytes, layer_w, layer_h)
+        arr_buf.extend(struct.pack("<I", len(qoi_data)))
+        arr_buf.extend(qoi_data)
+    else:
+        for p in tex_paths:
+            with Image.open(p) as im:
+                im = im.convert("RGBA").resize((layer_w, layer_h), Image.Resampling.LANCZOS)
+                raw_bytes = im.tobytes()
+            qoi_data = encode_qoi(raw_bytes, layer_w, layer_h)
+            arr_buf.extend(struct.pack("<I", len(qoi_data)))
+            arr_buf.extend(qoi_data)
+    dst_path.write_bytes(bytes(arr_buf))
+
+
+def _sample_mesh_colors(
+    scene,
+    mesh,
+    v_count: int,
+    search_roots: list[Path],
+    tex_cache: dict,
+    tex_registry: list[Path] | None = None,
+    tex_map: dict[Path, int] | None = None,
+):
     import numpy as np
 
     mat_idx = getattr(mesh, "material_index", -1)
@@ -209,20 +263,32 @@ def _sample_mesh_colors(scene, mesh, v_count: int, search_roots: list[Path], tex
     tex_list = textures_dict.get(1) or textures_dict.get("1") or []
     tex_ref = tex_list[0] if tex_list else ""
     tex_path = _find_texture_file(tex_ref, search_roots)
-    tex_data = _load_texture_rgba(tex_path, tex_cache)
 
-    uvs = None
+    uvs = np.zeros((v_count, 2), dtype=np.float32)
+    has_uvs = False
     if getattr(mesh, "texcoords", None) and len(mesh.texcoords) > 0:
-        raw_uv = np.asarray(mesh.texcoords[0], dtype=np.float32).flatten()
+        uv_ch = 0
+        if tex_path is not None and tex_path.name.lower() == "dragon_ground_color.jpg" and len(mesh.texcoords) > 1:
+            uv_ch = 1
+        raw_uv = np.asarray(mesh.texcoords[uv_ch], dtype=np.float32).flatten()
         if len(raw_uv) == v_count * 2:
-            uvs = raw_uv.reshape(-1, 2)
+            uv_r = raw_uv.reshape(-1, 2)
+            uvs[:, 0] = uv_r[:, 0]
+            uvs[:, 1] = 1.0 - uv_r[:, 1]
+            has_uvs = True
 
-    if tex_data is not None and uvs is not None:
+    if tex_registry is not None and tex_map is not None and tex_path is not None and has_uvs:
+        layer_idx = _register_tex_layer(tex_path, tex_registry, tex_map)
+        cols = np.ones((v_count, 3), dtype=np.float32)
+        layers = np.full(v_count, layer_idx, dtype=np.uint32)
+        return cols, uvs, layers
+
+    tex_data = _load_texture_rgba(tex_path, tex_cache)
+    if tex_data is not None and has_uvs:
         px, avg_rgb = tex_data
         h, w, _ = px.shape
         u = np.mod(uvs[:, 0], 1.0)
-        # FBX/Assimp usa V=0 embaixo; PNG usa y=0 no topo
-        v = np.mod(1.0 - uvs[:, 1], 1.0)
+        v = np.mod(uvs[:, 1], 1.0)
         ix = np.clip((u * (w - 1)).astype(np.int32), 0, w - 1)
         iy = np.clip((v * (h - 1)).astype(np.int32), 0, h - 1)
         sampled = px[iy, ix]
@@ -230,13 +296,22 @@ def _sample_mesh_colors(scene, mesh, v_count: int, search_roots: list[Path], tex
         alpha_mask = sampled[:, 3] < 128
         if np.any(alpha_mask):
             cols[alpha_mask] = np.power(avg_rgb, 2.2)
-        return cols
+        return cols, uvs, np.full(v_count, 0xFFFFFFFF, dtype=np.uint32)
 
     diffuse = mat.get("COLOR_DIFFUSE") if isinstance(mat, dict) else None
+    mat_name_l = str(mat.get("NAME", "")).lower() if isinstance(mat, dict) else ""
+    if "eye" in mat_name_l:
+        cols = np.tile([0.04, 0.04, 0.06], (v_count, 1)).astype(np.float32)
+        return cols, uvs, np.full(v_count, 0xFFFFFFFF, dtype=np.uint32)
+    if "teeth" in mat_name_l:
+        cols = np.tile([0.78, 0.72, 0.58], (v_count, 1)).astype(np.float32)
+        return cols, uvs, np.full(v_count, 0xFFFFFFFF, dtype=np.uint32)
     if diffuse and len(diffuse) >= 3 and sum(diffuse[:3]) > 0.01:
-        return np.tile(diffuse[:3], (v_count, 1)).astype(np.float32)
+        cols = np.tile(diffuse[:3], (v_count, 1)).astype(np.float32)
+        return cols, uvs, np.full(v_count, 0xFFFFFFFF, dtype=np.uint32)
 
-    return np.tile([0.78, 0.74, 0.70], (v_count, 1)).astype(np.float32)
+    cols = np.tile([0.78, 0.74, 0.70], (v_count, 1)).astype(np.float32)
+    return cols, uvs, np.full(v_count, 0xFFFFFFFF, dtype=np.uint32)
 
 
 def _extract_fbx_bone_map_and_offsets(fbx_path: Path):
@@ -263,10 +338,13 @@ def _cook_skinned_fbx(
     anim_paths: list[Path] | None = None,
     base_name_to_idx: dict[str, int] | None = None,
     base_offsets: dict | None = None,
+    tex_registry: list[Path] | None = None,
+    tex_map: dict[Path, int] | None = None,
 ) -> tuple[bool, dict[str, int] | None]:
     anim_paths = anim_paths or []
     src_mtime = max([fbx_path.stat().st_mtime, cooker_mtime] + [p.stat().st_mtime for p in anim_paths])
-    if dst_path.exists() and dst_path.stat().st_mtime >= src_mtime:
+    # Quando tex_registry é fornecido, precisamos processar para registrar as camadas de textura
+    if tex_registry is None and dst_path.exists() and dst_path.stat().st_mtime >= src_mtime:
         return False, base_name_to_idx
 
     try:
@@ -300,6 +378,8 @@ def _cook_skinned_fbx(
     all_positions = []
     all_normals = []
     all_colors = []
+    all_uvs = []
+    all_layers = []
     all_joints = []
     all_weights = []
     all_indices = []
@@ -310,12 +390,19 @@ def _cook_skinned_fbx(
     for mesh in scene.meshes:
         verts = np.asarray(mesh.vertices, dtype=np.float32).reshape(-1, 3)
         v_count = len(verts)
+        m_idx = getattr(mesh, "material_index", -1)
+        m_info = scene.materials[m_idx] if 0 <= m_idx < len(getattr(scene, "materials", [])) else {}
+        m_name = str(m_info.get("NAME", "")).strip().lower() if isinstance(m_info, dict) else ""
+        if m_name == "box" and v_count <= 8 and len(mesh.bones) == 0:
+            continue
         norms = (
             np.asarray(mesh.normals, dtype=np.float32).reshape(-1, 3)
             if mesh.normals is not None and len(mesh.normals) == v_count
             else np.tile([0.0, 1.0, 0.0], (v_count, 1)).astype(np.float32)
         )
-        cols = _sample_mesh_colors(scene, mesh, v_count, search_roots, tex_cache)
+        cols, uvs_m, layers_m = _sample_mesh_colors(
+            scene, mesh, v_count, search_roots, tex_cache, tex_registry, tex_map
+        )
         joints = np.zeros((v_count, 4), dtype=np.uint32)
         weights = np.zeros((v_count, 4), dtype=np.float32)
         outfit_deltas = {}
@@ -397,6 +484,8 @@ def _cook_skinned_fbx(
         all_positions.append(verts)
         all_normals.append(norms)
         all_colors.append(cols)
+        all_uvs.append(uvs_m)
+        all_layers.append(layers_m)
         all_joints.append(joints)
         all_weights.append(weights)
 
@@ -407,6 +496,8 @@ def _cook_skinned_fbx(
     positions = np.vstack(all_positions) if all_positions else np.zeros((0, 3), dtype=np.float32)
     normals = np.vstack(all_normals) if all_normals else np.zeros((0, 3), dtype=np.float32)
     colors = np.vstack(all_colors) if all_colors else np.zeros((0, 3), dtype=np.float32)
+    uvs_all = np.vstack(all_uvs) if all_uvs else np.zeros((0, 2), dtype=np.float32)
+    layers_all = np.concatenate(all_layers) if all_layers else np.zeros((0,), dtype=np.uint32)
     joints = np.vstack(all_joints) if all_joints else np.zeros((0, 4), dtype=np.uint32)
     weights = np.vstack(all_weights) if all_weights else np.zeros((0, 4), dtype=np.float32)
 
@@ -444,13 +535,14 @@ def _cook_skinned_fbx(
             _extract_anims(anim_scene)
 
     buf = bytearray()
-    buf.extend(b"EVCH0001")
+    buf.extend(b"EVCH0002")
     buf.extend(struct.pack("<IIII", len(positions), len(all_indices), num_bones, len(clips)))
 
     for i in range(len(positions)):
-        buf.extend(struct.pack("<9f4I4f",
+        buf.extend(struct.pack("<9f4I4f2fI",
             *positions[i], *normals[i], *colors[i],
-            *joints[i], *weights[i]
+            *joints[i], *weights[i],
+            float(uvs_all[i, 0]), float(uvs_all[i, 1]), int(layers_all[i])
         ))
 
     if all_indices:
@@ -489,7 +581,13 @@ def _cook_skinned_fbx(
     return True, name_to_idx
 
 
-def cook_player_character(assets_src: Path, out_dir: Path, cooker_mtime: float) -> bool:
+def cook_player_character(
+    assets_src: Path,
+    out_dir: Path,
+    cooker_mtime: float,
+    tex_registry: list[Path] | None = None,
+    tex_map: dict[Path, int] | None = None,
+) -> bool:
     char_fbx = _find_first(
         assets_src / "Universal Base Characters", "Superhero_Male_FullBody.fbx"
     )
@@ -509,7 +607,13 @@ def cook_player_character(assets_src: Path, out_dir: Path, cooker_mtime: float) 
 
     search_roots = [char_fbx.parent.parent, assets_src / "Universal Base Characters"]
     cooked_any, base_bone_map = _cook_skinned_fbx(
-        char_fbx, dst_path, search_roots, cooker_mtime, anim_paths=existing_anims
+        char_fbx,
+        dst_path,
+        search_roots,
+        cooker_mtime,
+        anim_paths=existing_anims,
+        tex_registry=tex_registry,
+        tex_map=tex_map,
     )
 
     # Corpo feminino próprio (com suas próprias offset_matrices de dedos/mãos e animação)
@@ -525,6 +629,8 @@ def cook_player_character(assets_src: Path, out_dir: Path, cooker_mtime: float) 
             search_roots,
             cooker_mtime,
             anim_paths=existing_anims[:1],
+            tex_registry=tex_registry,
+            tex_map=tex_map,
         )
         cooked_any = cooked_any or did_fem
 
@@ -545,7 +651,7 @@ def cook_player_character(assets_src: Path, out_dir: Path, cooker_mtime: float) 
                 continue
             outfit_dst = chars_out / out_name
             need_mtime = max(outfit_fbx.stat().st_mtime, cooker_mtime)
-            if outfit_dst.exists() and outfit_dst.stat().st_mtime >= need_mtime:
+            if tex_registry is None and outfit_dst.exists() and outfit_dst.stat().st_mtime >= need_mtime:
                 continue
             ref_fbx = female_fbx if (is_female and female_fbx is not None) else char_fbx
             if is_female:
@@ -563,32 +669,47 @@ def cook_player_character(assets_src: Path, out_dir: Path, cooker_mtime: float) 
                 cooker_mtime,
                 base_name_to_idx=target_map,
                 base_offsets=target_offsets,
+                tex_registry=tex_registry,
+                tex_map=tex_map,
             )
             cooked_any = cooked_any or did_cook
 
     return cooked_any
 
 
-def cook_monsters(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
+def cook_monsters(
+    assets_src: Path,
+    out_dir: Path,
+    cooker_mtime: float,
+    tex_registry: list[Path] | None = None,
+    tex_map: dict[Path, int] | None = None,
+) -> int:
     monsters_dir = assets_src / "Ultimate Monsters"
     if not monsters_dir.exists():
         return 0
 
     chars_out = out_dir / "characters"
     chars_out.mkdir(parents=True, exist_ok=True)
-    search_roots = [monsters_dir]
+    search_roots = [monsters_dir, assets_src / "spider", assets_src / "Dragon"]
 
     specs = [
         ("mob_blob.evch", monsters_dir / "Blob" / "FBX" / "PinkBlob.fbx"),
         ("mob_flying.evch", monsters_dir / "Flying" / "FBX" / "Dragon.fbx"),
         ("mob_big.evch", monsters_dir / "Big" / "FBX" / "Orc.fbx"),
+        ("mob_spider.evch", assets_src / "spider" / "Spider.fbx"),
+        ("mob_black_dragon.evch", assets_src / "Dragon" / "fbx" / "Dragon_Baked_Actions_fbx_7.4_binary.fbx"),
     ]
     cooked = 0
     for out_name, fbx_path in specs:
         if not fbx_path.exists():
             continue
         did_cook, _ = _cook_skinned_fbx(
-            fbx_path, chars_out / out_name, search_roots, cooker_mtime
+            fbx_path,
+            chars_out / out_name,
+            search_roots,
+            cooker_mtime,
+            tex_registry=tex_registry,
+            tex_map=tex_map,
         )
         if did_cook:
             cooked += 1
@@ -806,6 +927,42 @@ def _sample_nature_colors(
     return np.tile(_srgb_to_linear([0.35, 0.50, 0.25]), (v_count, 1)).astype(np.float32)
 
 
+def _resolve_nature_texture(scene, mesh, tex_dir: Path) -> tuple[Path | None, str]:
+    mat_idx = getattr(mesh, "material_index", -1)
+    mat = scene.materials[mat_idx] if 0 <= mat_idx < len(getattr(scene, "materials", [])) else {}
+    textures_dict = mat.get("TEXTURES", {}) if isinstance(mat, dict) else {}
+    tex_list = textures_dict.get(1) or textures_dict.get("1") or []
+    tex_ref = tex_list[0] if tex_list else ""
+    tex_path = _find_texture_file(tex_ref, [tex_dir])
+
+    mat_name = str(mat.get("NAME", "")).strip() if isinstance(mat, dict) else ""
+    if tex_path is None and mat_name:
+        mat_key = mat_name.lower()
+        mat_map = {
+            "bark_normaltree": "Bark_NormalTree.png",
+            "bark_deadtree": "Bark_DeadTree.png",
+            "bark_twistedtree": "Bark_TwistedTree.png",
+            "leaves_normaltree": "Leaves_NormalTree.png",
+            "leaves_pine": "Leaf_Pine.png",
+            "leaves_twistedtree": "Leaves_TwistedTree.png",
+            "leaves": "Leaves.png",
+            "rocks": "Rocks_Diffuse.png",
+            "pathrocks": "PathRocks_Diffuse.png",
+            "flowers": "Flowers.png",
+            "mushrooms": "Mushrooms.png",
+            "grass": "Grass.png",
+        }
+        mapped = mat_map.get(mat_key)
+        if mapped and (tex_dir / mapped).exists():
+            tex_path = tex_dir / mapped
+        else:
+            for cand in [f"{mat_name}.png", f"{mat_name}_Diffuse.png"]:
+                if (tex_dir / cand).exists():
+                    tex_path = tex_dir / cand
+                    break
+    return tex_path, mat_name
+
+
 def cook_nature(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
     nature_root = assets_src / "Stylized Nature MegaKit"
     fbx_dir = nature_root / "FBX"
@@ -822,6 +979,7 @@ def cook_nature(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
 
     nature_out = out_dir / "nature"
     nature_out.mkdir(parents=True, exist_ok=True)
+    nat_tex_arr = nature_out / "textures.evtxarr1"
 
     # (out_name, fbx_name, target_height_m)
     specs = [
@@ -848,8 +1006,21 @@ def cook_nature(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
         ("pebble_round_1.evstmdl1", "Pebble_Round_1.fbx", 0.32),
     ]
 
+    need_all = not nat_tex_arr.exists() or nat_tex_arr.stat().st_mtime < cooker_mtime
+    if not need_all:
+        for out_name, fbx_name, _ in specs:
+            src = fbx_dir / fbx_name
+            dst = nature_out / out_name
+            if src.exists() and (not dst.exists() or dst.stat().st_mtime < max(src.stat().st_mtime, cooker_mtime)):
+                need_all = True
+                break
+    if not need_all:
+        return 0
+
     cooked = 0
     tex_cache = {}
+    nat_tex_registry: list[Path] = []
+    nat_tex_map: dict[Path, int] = {}
     flags = assimp_py.Process_Triangulate | assimp_py.Process_GenSmoothNormals
 
     for out_name, fbx_name, target_h in specs:
@@ -857,14 +1028,13 @@ def cook_nature(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
         if not src.exists():
             continue
         dst = nature_out / out_name
-        src_mtime = max(src.stat().st_mtime, cooker_mtime)
-        if dst.exists() and dst.stat().st_mtime >= src_mtime:
-            continue
 
         scene = assimp_py.import_file(str(src), flags)
         all_pos = []
         all_norm = []
+        all_uv = []
         all_col = []
+        all_layer = []
         all_idx = []
         v_off = 0
 
@@ -881,11 +1051,35 @@ def cook_nature(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
             # Stylized Nature MegaKit FBX vem em Z-up -> Y-up
             pos = np.stack([raw_v[:, 0], raw_v[:, 2], -raw_v[:, 1]], axis=1)
             norm = np.stack([raw_n[:, 0], raw_n[:, 2], -raw_n[:, 1]], axis=1)
-            cols = _sample_nature_colors(scene, mesh, v_cnt, tex_dir, tex_cache)
+
+            uvs = np.zeros((v_cnt, 2), dtype=np.float32)
+            has_uvs = False
+            if getattr(mesh, "texcoords", None) and len(mesh.texcoords) > 0:
+                raw_uv = np.asarray(mesh.texcoords[0], dtype=np.float32).flatten()
+                if len(raw_uv) == v_cnt * 2:
+                    uv_r = raw_uv.reshape(-1, 2)
+                    uvs[:, 0] = uv_r[:, 0]
+                    uvs[:, 1] = 1.0 - uv_r[:, 1]
+                    has_uvs = True
+
+            tex_path, mat_name = _resolve_nature_texture(scene, mesh, tex_dir)
+            mk = mat_name.lower()
+            is_foliage = any(k in mk for k in ("leaf", "leaves", "pine", "grass", "flower"))
+            if tex_path is not None and has_uvs:
+                layer_idx = _register_tex_layer(tex_path, nat_tex_registry, nat_tex_map)
+                if is_foliage:
+                    layer_idx |= 0x10000
+                cols = np.ones((v_cnt, 3), dtype=np.float32)
+                layers = np.full(v_cnt, layer_idx, dtype=np.uint32)
+            else:
+                cols = _sample_nature_colors(scene, mesh, v_cnt, tex_dir, tex_cache)
+                layers = np.full(v_cnt, 0xFFFFFFFF, dtype=np.uint32)
 
             all_pos.append(pos)
             all_norm.append(norm)
+            all_uv.append(uvs)
             all_col.append(cols)
+            all_layer.append(layers)
             idx_arr = np.asarray(mesh.indices, dtype=np.uint32).flatten()
             all_idx.extend((idx_arr + v_off).tolist())
             v_off += v_cnt
@@ -895,7 +1089,9 @@ def cook_nature(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
 
         positions = np.vstack(all_pos)
         normals = np.vstack(all_norm)
+        uvs = np.vstack(all_uv)
         colors = np.vstack(all_col)
+        layers = np.concatenate(all_layer)
 
         min_y = float(positions[:, 1].min())
         max_y = float(positions[:, 1].max())
@@ -905,16 +1101,38 @@ def cook_nature(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
         # Mantém pequena raiz enterrada (-0.08m) para não flutuar em declives
         positions[:, 1] -= min_y * scale + 0.08
 
+        min_b = positions.min(axis=0)
+        max_b = positions.max(axis=0)
+        center = (min_b + max_b) * 0.5
+        radius = float(np.linalg.norm(positions - center, axis=1).max()) if len(positions) else 1.0
+
         buf = bytearray()
-        buf.extend(b"EVSTMDL1")
-        buf.extend(struct.pack("<II", len(positions), len(all_idx)))
+        buf.extend(b"EVTXMDL1")
+        buf.extend(struct.pack("<IIf3f", len(positions), len(all_idx), radius, float(center[0]), float(center[1]), float(center[2])))
         for i in range(len(positions)):
-            buf.extend(struct.pack("<9f", *positions[i], *normals[i], *colors[i]))
+            buf.extend(
+                struct.pack(
+                    "<11fI",
+                    float(positions[i, 0]),
+                    float(positions[i, 1]),
+                    float(positions[i, 2]),
+                    float(normals[i, 0]),
+                    float(normals[i, 1]),
+                    float(normals[i, 2]),
+                    float(uvs[i, 0]),
+                    float(uvs[i, 1]),
+                    float(colors[i, 0]),
+                    float(colors[i, 1]),
+                    float(colors[i, 2]),
+                    int(layers[i]),
+                )
+            )
         if all_idx:
             buf.extend(struct.pack(f"<{len(all_idx)}I", *all_idx))
         dst.write_bytes(bytes(buf))
         cooked += 1
 
+    _write_evtxarr1(nat_tex_arr, nat_tex_registry, 512, 512)
     return cooked
 
 
@@ -932,7 +1150,6 @@ def _village_material_layer(mat_name: str) -> tuple[int, list[float]]:
         "mi_vine": (8, [1.0, 1.0, 1.0]),
         "mi_windowglass": (9, [0.95, 0.96, 1.0]),
         "mi_metalornaments": (10, [1.0, 1.0, 1.0]),
-        "mauser_98k": (11, [1.0, 1.0, 1.0]),
     }
     if key in mapping:
         return mapping[key]
@@ -991,18 +1208,13 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
         ("T_VineLeaf.png", (68, 128, 48, 255), 1.0),
         ("T_WindowGradient.png", (128, 168, 206, 255), 1.0),
         ("__metal_fallback__", (58, 62, 68, 255), 1.0),
-        ("__mauser_98k__", (120, 92, 66, 255), 1.0),
     ]
     tex_arr_dst = village_out / "textures.evtxarr1"
     tex_mtime = cooker_mtime
-    mauser_diff = assets_src / "Mauser_98K" / "Mauser98K_Diffuse_1K.png"
-    mauser_ao = assets_src / "Mauser_98K" / "Mauser98K_AO_1K.png"
     for fname, _, _ in tex_layers:
         p = tex_dir / fname
         if p.exists():
             tex_mtime = max(tex_mtime, p.stat().st_mtime)
-    if mauser_diff.exists():
-        tex_mtime = max(tex_mtime, mauser_diff.stat().st_mtime)
 
     if not tex_arr_dst.exists() or tex_arr_dst.stat().st_mtime < tex_mtime:
         layer_w, layer_h = 512, 512
@@ -1010,35 +1222,24 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
         arr_buf.extend(b"EVTXARR1")
         arr_buf.extend(struct.pack("<III", len(tex_layers), layer_w, layer_h))
         for fname, fallback_rgba, mul in tex_layers:
-            if fname == "__mauser_98k__" and mauser_diff.exists():
-                with Image.open(mauser_diff) as im:
+            p = tex_dir / fname
+            if p.exists():
+                with Image.open(p) as im:
                     im = im.convert("RGBA").resize((layer_w, layer_h), Image.Resampling.LANCZOS)
-                    px = np.asarray(im, dtype=np.float32)
-                    if mauser_ao.exists():
-                        with Image.open(mauser_ao) as ao_im:
-                            ao_im = ao_im.convert("L").resize((layer_w, layer_h), Image.Resampling.LANCZOS)
-                            ao = np.asarray(ao_im, dtype=np.float32) / 255.0
-                            px[:, :, :3] *= (0.35 + 0.65 * ao[:, :, None])
-                    raw_bytes = np.clip(px, 0, 255).astype(np.uint8).tobytes()
+                    if mul < 0.999:
+                        px = np.asarray(im, dtype=np.float32)
+                        px[:, :, :3] *= mul
+                        raw_bytes = np.clip(px, 0, 255).astype(np.uint8).tobytes()
+                    else:
+                        raw_bytes = im.tobytes()
             else:
-                p = tex_dir / fname
-                if p.exists():
-                    with Image.open(p) as im:
-                        im = im.convert("RGBA").resize((layer_w, layer_h), Image.Resampling.LANCZOS)
-                        if mul < 0.999:
-                            px = np.asarray(im, dtype=np.float32)
-                            px[:, :, :3] *= mul
-                            raw_bytes = np.clip(px, 0, 255).astype(np.uint8).tobytes()
-                        else:
-                            raw_bytes = im.tobytes()
-                else:
-                    raw_bytes = bytes(fallback_rgba) * (layer_w * layer_h)
+                raw_bytes = bytes(fallback_rgba) * (layer_w * layer_h)
             qoi_data = encode_qoi(raw_bytes, layer_w, layer_h)
             arr_buf.extend(struct.pack("<I", len(qoi_data)))
             arr_buf.extend(qoi_data)
         tex_arr_dst.write_bytes(bytes(arr_buf))
 
-    # 2) Cozinhar todas as peças FBX da vila + assets avulsos (ex: Mauser_98K) para EVTXMDL1
+    # 2) Cozinhar todas as peças FBX da vila para EVTXMDL1
     cooked = 0
     catalog_lines = []
     flags = assimp_py.Process_Triangulate | assimp_py.Process_GenSmoothNormals
@@ -1048,10 +1249,6 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
         slug = src.stem.lower()
         subcat, display_name = _village_subcat_and_name(src.stem)
         fbx_jobs.append((src, slug, subcat, display_name, None))
-
-    mauser_fbx = assets_src / "Mauser_98K" / "Mauser_98K.fbx"
-    if mauser_fbx.exists():
-        fbx_jobs.append((mauser_fbx, "mauser_98k", "Props", "Mauser 98K", 1.12))
 
     for src, slug, subcat, display_name, target_max_len in fbx_jobs:
         dst = village_out / f"{slug}.evtxmdl1"
@@ -1097,13 +1294,32 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
                 cols = np.tile(np.array(col_rgb, dtype=np.float32), (v_cnt, 1))
                 layers = np.full(v_cnt, layer_idx, dtype=np.uint32)
 
+                idx_arr = np.asarray(mesh.indices, dtype=np.uint32).flatten()
+
+                # Simplificação espacial em grid para malhas muito densas (> 120k verts, ex: tree_small_02_4k)
+                if v_cnt > 120_000 and len(idx_arr) >= 3:
+                    grid_res = 68.0
+                    bmin = pos.min(axis=0)
+                    bspan = np.maximum(pos.max(axis=0) - bmin, 1e-4)
+                    cell = np.floor((pos - bmin) / bspan * grid_res).astype(np.int64)
+                    cell = np.clip(cell, 0, int(grid_res))
+                    cell_keys = (cell[:, 0] * 10000 + cell[:, 1] * 100 + cell[:, 2])
+                    _, first_idx, inv_map = np.unique(cell_keys, return_index=True, return_inverse=True)
+                    pos = pos[first_idx]
+                    norm = norm[first_idx]
+                    uvs = uvs[first_idx]
+                    cols = cols[first_idx]
+                    layers = layers[first_idx]
+                    v_cnt = len(pos)
+                    tris = inv_map[idx_arr.reshape(-1, 3)]
+                    valid = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])
+                    idx_arr = tris[valid].astype(np.uint32).flatten()
+
                 all_pos.append(pos)
                 all_norm.append(norm)
                 all_uv.append(uvs)
                 all_col.append(cols)
                 all_layer.append(layers)
-
-                idx_arr = np.asarray(mesh.indices, dtype=np.uint32).flatten()
                 all_idx.extend((idx_arr + v_off).tolist())
                 v_off += v_cnt
 
@@ -1135,26 +1351,22 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
             buf = bytearray()
             buf.extend(b"EVTXMDL1")
             buf.extend(struct.pack("<IIf3f", len(positions), len(all_idx), radius, float(center[0]), float(center[1]), float(center[2])))
-            for i in range(len(positions)):
-                buf.extend(
-                    struct.pack(
-                        "<11fI",
-                        float(positions[i, 0]),
-                        float(positions[i, 1]),
-                        float(positions[i, 2]),
-                        float(normals[i, 0]),
-                        float(normals[i, 1]),
-                        float(normals[i, 2]),
-                        float(uvs[i, 0]),
-                        float(uvs[i, 1]),
-                        float(colors[i, 0]),
-                        float(colors[i, 1]),
-                        float(colors[i, 2]),
-                        int(layers[i]),
-                    )
-                )
+            v_dtype = np.dtype([
+                ("px", "<f4"), ("py", "<f4"), ("pz", "<f4"),
+                ("nx", "<f4"), ("ny", "<f4"), ("nz", "<f4"),
+                ("u", "<f4"), ("v", "<f4"),
+                ("r", "<f4"), ("g", "<f4"), ("b", "<f4"),
+                ("layer", "<u4"),
+            ])
+            v_arr = np.empty(len(positions), dtype=v_dtype)
+            v_arr["px"], v_arr["py"], v_arr["pz"] = positions[:, 0], positions[:, 1], positions[:, 2]
+            v_arr["nx"], v_arr["ny"], v_arr["nz"] = normals[:, 0], normals[:, 1], normals[:, 2]
+            v_arr["u"], v_arr["v"] = uvs[:, 0], uvs[:, 1]
+            v_arr["r"], v_arr["g"], v_arr["b"] = colors[:, 0], colors[:, 1], colors[:, 2]
+            v_arr["layer"] = layers
+            buf.extend(v_arr.tobytes())
             if all_idx:
-                buf.extend(struct.pack(f"<{len(all_idx)}I", *all_idx))
+                buf.extend(np.asarray(all_idx, dtype="<u4").tobytes())
             dst.write_bytes(bytes(buf))
             cooked += 1
 
@@ -1169,6 +1381,285 @@ def cook_village(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
     return cooked
 
 
+def _compute_tangents(positions, normals, uvs, indices):
+    import numpy as np
+
+    n_verts = len(positions)
+    tan_acc = np.zeros((n_verts, 3), dtype=np.float32)
+    bitan_acc = np.zeros((n_verts, 3), dtype=np.float32)
+    if len(indices) >= 3:
+        tris = np.asarray(indices, dtype=np.int64).reshape(-1, 3)
+        i0, i1, i2 = tris[:, 0], tris[:, 1], tris[:, 2]
+        e1 = positions[i1] - positions[i0]
+        e2 = positions[i2] - positions[i0]
+        duv1 = uvs[i1] - uvs[i0]
+        duv2 = uvs[i2] - uvs[i0]
+        det = duv1[:, 0] * duv2[:, 1] - duv1[:, 1] * duv2[:, 0]
+        inv_det = np.where(np.abs(det) > 1e-7, 1.0 / np.where(np.abs(det) > 1e-7, det, 1.0), 0.0)
+        t = (e1 * duv2[:, 1:2] - e2 * duv1[:, 1:2]) * inv_det[:, None]
+        b = (e2 * duv1[:, 0:1] - e1 * duv2[:, 0:1]) * inv_det[:, None]
+        np.add.at(tan_acc, i0, t)
+        np.add.at(tan_acc, i1, t)
+        np.add.at(tan_acc, i2, t)
+        np.add.at(bitan_acc, i0, b)
+        np.add.at(bitan_acc, i1, b)
+        np.add.at(bitan_acc, i2, b)
+
+    # Gram-Schmidt orthogonalize
+    n_dot_t = np.sum(normals * tan_acc, axis=1, keepdims=True)
+    t_ortho = tan_acc - normals * n_dot_t
+    t_len = np.linalg.norm(t_ortho, axis=1, keepdims=True)
+    # Fallback quando UV é degenerado
+    fallback_t = np.cross(normals, np.array([0.0, 1.0, 0.0], dtype=np.float32))
+    fb_len = np.linalg.norm(fallback_t, axis=1, keepdims=True)
+    fallback_t = np.where(fb_len > 1e-4, fallback_t / np.maximum(fb_len, 1e-4), np.array([1.0, 0.0, 0.0], dtype=np.float32))
+    tangents_xyz = np.where(t_len > 1e-5, t_ortho / np.maximum(t_len, 1e-5), fallback_t)
+    handed = np.where(np.sum(np.cross(normals, tangents_xyz) * bitan_acc, axis=1) < 0.0, -1.0, 1.0).astype(np.float32)
+    return np.column_stack([tangents_xyz, handed]).astype(np.float32)
+
+
+def _height_to_normal_rgba(height_img, size: int = 1024, strength: float = 3.0) -> bytes:
+    import numpy as np
+    from PIL import Image
+
+    im = height_img.convert("L").resize((size, size), Image.Resampling.LANCZOS)
+    h = np.asarray(im, dtype=np.float32) / 255.0
+    dx = (np.roll(h, -1, axis=1) - np.roll(h, 1, axis=1)) * strength
+    dy = (np.roll(h, -1, axis=0) - np.roll(h, 1, axis=0)) * strength
+    nx = -dx
+    ny = dy
+    nz = np.ones_like(h)
+    inv_len = 1.0 / np.sqrt(nx * nx + ny * ny + nz * nz)
+    rgba = np.empty((size, size, 4), dtype=np.uint8)
+    rgba[:, :, 0] = np.clip((nx * inv_len * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
+    rgba[:, :, 1] = np.clip((ny * inv_len * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
+    rgba[:, :, 2] = np.clip((nz * inv_len * 0.5 + 0.5) * 255.0, 0, 255).astype(np.uint8)
+    rgba[:, :, 3] = 255
+    return rgba.tobytes()
+
+
+def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
+    try:
+        import assimp_py
+        import numpy as np
+        from PIL import Image
+    except Exception as exc:
+        print(f"[AssetCooker] assimp_py/numpy/PIL indisponível ({exc}); pulando cooking PBR.")
+        return 0
+
+    pbr_out = out_dir / "pbr"
+    pbr_out.mkdir(parents=True, exist_ok=True)
+    tex_size = 1024
+
+    # Specs: (slug, display_name, collider_kind, fbx_path, target_max_len, albedo, normal, arm_or_tuple, disp_fallback)
+    specs = []
+    mauser_dir = assets_src / "Mauser_98K"
+    if (mauser_dir / "Mauser_98K.fbx").exists():
+        specs.append((
+            "mauser_98k",
+            "Mauser 98K (PBR)",
+            "box",
+            mauser_dir / "Mauser_98K.fbx",
+            1.12,
+            mauser_dir / "Mauser98K_Diffuse_1K.png",
+            mauser_dir / "Mauser98K_Normal_1K.png",
+            (
+                mauser_dir / "Mauser98K_AO_1K.png",
+                mauser_dir / "Mauser98K_Roughness_1K.png",
+                mauser_dir / "Mauser98K_Metallic_1K.png",
+            ),
+            None,
+        ))
+    tree_dir = assets_src / "tree_small_02_4k"
+    if (tree_dir / "tree_small_02_4k.fbx").exists():
+        specs.append((
+            "tree_small_02",
+            "Arvore Realista 02 (PBR)",
+            "trunk",
+            tree_dir / "tree_small_02_4k.fbx",
+            None,
+            tree_dir / "textures" / "tree_small_02_diff_4k.jpg",
+            None,
+            tree_dir / "textures" / "tree_small_02_arm_4k.jpg",
+            tree_dir / "textures" / "tree_small_02_disp_4k.png",
+        ))
+
+    cooked = 0
+    catalog_lines = []
+    flags = assimp_py.Process_Triangulate | assimp_py.Process_GenSmoothNormals
+
+    for slug, display_name, col_kind, fbx_path, target_len, diff_p, norm_p, arm_spec, disp_p in specs:
+        mdl_dst = pbr_out / f"{slug}.evpbrm01"
+        tex_dst = pbr_out / f"{slug}.evpbrt01"
+        src_mtime = max(fbx_path.stat().st_mtime, cooker_mtime)
+        if diff_p and diff_p.exists():
+            src_mtime = max(src_mtime, diff_p.stat().st_mtime)
+
+        if not tex_dst.exists() or tex_dst.stat().st_mtime < src_mtime:
+            # 1) Albedo
+            if diff_p and diff_p.exists():
+                with Image.open(diff_p) as im:
+                    albedo_bytes = im.convert("RGBA").resize((tex_size, tex_size), Image.Resampling.LANCZOS).tobytes()
+            else:
+                albedo_bytes = bytes((200, 200, 200, 255)) * (tex_size * tex_size)
+
+            # 2) Normal
+            if norm_p and norm_p.exists():
+                with Image.open(norm_p) as im:
+                    normal_bytes = im.convert("RGBA").resize((tex_size, tex_size), Image.Resampling.LANCZOS).tobytes()
+            elif disp_p and disp_p.exists():
+                with Image.open(disp_p) as im:
+                    normal_bytes = _height_to_normal_rgba(im, tex_size, 3.2)
+            else:
+                normal_bytes = bytes((128, 128, 255, 255)) * (tex_size * tex_size)
+
+            # 3) ARM (R=AO, G=Roughness, B=Metallic)
+            if isinstance(arm_spec, tuple):
+                ao_p, rough_p, met_p = arm_spec
+                arm_arr = np.full((tex_size, tex_size, 4), 255, dtype=np.uint8)
+                if ao_p and ao_p.exists():
+                    with Image.open(ao_p) as im:
+                        arm_arr[:, :, 0] = np.asarray(im.convert("L").resize((tex_size, tex_size), Image.Resampling.LANCZOS))
+                if rough_p and rough_p.exists():
+                    with Image.open(rough_p) as im:
+                        arm_arr[:, :, 1] = np.asarray(im.convert("L").resize((tex_size, tex_size), Image.Resampling.LANCZOS))
+                else:
+                    arm_arr[:, :, 1] = 180
+                if met_p and met_p.exists():
+                    with Image.open(met_p) as im:
+                        arm_arr[:, :, 2] = np.asarray(im.convert("L").resize((tex_size, tex_size), Image.Resampling.LANCZOS))
+                else:
+                    arm_arr[:, :, 2] = 0
+                arm_bytes = arm_arr.tobytes()
+            elif arm_spec and arm_spec.exists():
+                with Image.open(arm_spec) as im:
+                    arm_bytes = im.convert("RGBA").resize((tex_size, tex_size), Image.Resampling.LANCZOS).tobytes()
+            else:
+                arm_bytes = bytes((255, 190, 0, 255)) * (tex_size * tex_size)
+
+            tbuf = bytearray()
+            tbuf.extend(b"EVPBRT01")
+            tbuf.extend(struct.pack("<II", tex_size, tex_size))
+            for raw in (albedo_bytes, normal_bytes, arm_bytes):
+                q = encode_qoi(raw, tex_size, tex_size)
+                tbuf.extend(struct.pack("<I", len(q)))
+                tbuf.extend(q)
+            tex_dst.write_bytes(bytes(tbuf))
+
+        if not mdl_dst.exists() or mdl_dst.stat().st_mtime < src_mtime:
+            scene = assimp_py.import_file(str(fbx_path), flags)
+            all_pos, all_norm, all_uv, all_flags, all_idx = [], [], [], [], []
+            v_off = 0
+            for mesh in scene.meshes:
+                raw_v = np.asarray(mesh.vertices, dtype=np.float32).reshape(-1, 3)
+                v_cnt = len(raw_v)
+                if v_cnt == 0:
+                    continue
+                raw_n = (
+                    np.asarray(mesh.normals, dtype=np.float32).reshape(-1, 3)
+                    if mesh.normals is not None and len(mesh.normals) == v_cnt
+                    else np.tile([0.0, 0.0, 1.0], (v_cnt, 1)).astype(np.float32)
+                )
+                pos = np.stack([raw_v[:, 0], raw_v[:, 2], -raw_v[:, 1]], axis=1)
+                norm = np.stack([raw_n[:, 0], raw_n[:, 2], -raw_n[:, 1]], axis=1)
+                uvs = np.zeros((v_cnt, 2), dtype=np.float32)
+                if getattr(mesh, "texcoords", None) and len(mesh.texcoords) > 0:
+                    raw_uv = np.asarray(mesh.texcoords[0], dtype=np.float32).flatten()
+                    if len(raw_uv) == v_cnt * 2:
+                        uv_r = raw_uv.reshape(-1, 2)
+                        uvs[:, 0] = uv_r[:, 0]
+                        uvs[:, 1] = 1.0 - uv_r[:, 1]
+
+                mat_idx = getattr(mesh, "material_index", -1)
+                mat = scene.materials[mat_idx] if 0 <= mat_idx < len(getattr(scene, "materials", [])) else {}
+                mat_name = str(mat.get("NAME", "")).lower() if isinstance(mat, dict) else ""
+                is_leaf = 1 if ("leaf" in mat_name or "leaves" in mat_name) else 0
+                fl = np.full(v_cnt, is_leaf, dtype=np.uint32)
+
+                idx_arr = np.asarray(mesh.indices, dtype=np.uint32).flatten()
+                if v_cnt > 120_000 and len(idx_arr) >= 3:
+                    grid_res = 68.0
+                    bmin = pos.min(axis=0)
+                    bspan = np.maximum(pos.max(axis=0) - bmin, 1e-4)
+                    cell = np.clip(np.floor((pos - bmin) / bspan * grid_res).astype(np.int64), 0, int(grid_res))
+                    cell_keys = cell[:, 0] * 10000 + cell[:, 1] * 100 + cell[:, 2]
+                    _, first_idx, inv_map = np.unique(cell_keys, return_index=True, return_inverse=True)
+                    pos, norm, uvs, fl = pos[first_idx], norm[first_idx], uvs[first_idx], fl[first_idx]
+                    v_cnt = len(pos)
+                    tris = inv_map[idx_arr.reshape(-1, 3)]
+                    valid = (tris[:, 0] != tris[:, 1]) & (tris[:, 1] != tris[:, 2]) & (tris[:, 0] != tris[:, 2])
+                    idx_arr = tris[valid].astype(np.uint32).flatten()
+
+                all_pos.append(pos)
+                all_norm.append(norm)
+                all_uv.append(uvs)
+                all_flags.append(fl)
+                all_idx.extend((idx_arr + v_off).tolist())
+                v_off += v_cnt
+
+            if not all_pos:
+                continue
+
+            positions = np.vstack(all_pos)
+            normals = np.vstack(all_norm)
+            uvs = np.vstack(all_uv)
+            flags_arr = np.concatenate(all_flags)
+
+            if target_len is not None:
+                ext = positions.max(axis=0) - positions.min(axis=0)
+                scale = target_len / (float(ext.max()) if ext.max() > 1e-4 else 1.0)
+                positions *= scale
+                c_xz = (positions.min(axis=0) + positions.max(axis=0)) * 0.5
+                positions[:, 0] -= c_xz[0]
+                positions[:, 2] -= c_xz[2]
+                positions[:, 1] -= positions[:, 1].min()
+            else:
+                positions[:, 1] -= positions[:, 1].min() + 0.05
+
+            tangents = _compute_tangents(positions, normals, uvs, all_idx)
+            min_b, max_b = positions.min(axis=0), positions.max(axis=0)
+            center = (min_b + max_b) * 0.5
+            radius = float(np.linalg.norm(positions - center, axis=1).max()) if len(positions) else 1.0
+            half_ext = (max_b - min_b) * 0.5
+
+            mbuf = bytearray()
+            mbuf.extend(b"EVPBRM01")
+            mbuf.extend(struct.pack(
+                "<IIf6f",
+                len(positions), len(all_idx), radius,
+                float(center[0]), float(center[1]), float(center[2]),
+                float(half_ext[0]), float(half_ext[1]), float(half_ext[2]),
+            ))
+            v_dtype = np.dtype([
+                ("px", "<f4"), ("py", "<f4"), ("pz", "<f4"),
+                ("nx", "<f4"), ("ny", "<f4"), ("nz", "<f4"),
+                ("tx", "<f4"), ("ty", "<f4"), ("tz", "<f4"), ("tw", "<f4"),
+                ("u", "<f4"), ("v", "<f4"),
+                ("flags", "<u4"),
+            ])
+            v_arr = np.empty(len(positions), dtype=v_dtype)
+            v_arr["px"], v_arr["py"], v_arr["pz"] = positions[:, 0], positions[:, 1], positions[:, 2]
+            v_arr["nx"], v_arr["ny"], v_arr["nz"] = normals[:, 0], normals[:, 1], normals[:, 2]
+            v_arr["tx"], v_arr["ty"], v_arr["tz"], v_arr["tw"] = tangents[:, 0], tangents[:, 1], tangents[:, 2], tangents[:, 3]
+            v_arr["u"], v_arr["v"] = uvs[:, 0], uvs[:, 1]
+            v_arr["flags"] = flags_arr
+            mbuf.extend(v_arr.tobytes())
+            if all_idx:
+                mbuf.extend(np.asarray(all_idx, dtype="<u4").tobytes())
+            mdl_dst.write_bytes(bytes(mbuf))
+            cooked += 1
+
+        if mdl_dst.exists() and tex_dst.exists():
+            catalog_lines.append(f"{slug}\t{display_name}\t{col_kind}")
+
+    cat_path = pbr_out / "catalog.tsv"
+    cat_txt = "\n".join(catalog_lines) + ("\n" if catalog_lines else "")
+    if not cat_path.exists() or cat_path.read_text(encoding="utf-8") != cat_txt:
+        cat_path.write_text(cat_txt, encoding="utf-8")
+
+    return cooked
+
+
 def main() -> int:
     repo_root = Path(__file__).resolve().parent.parent
     assets_src = repo_root / "Game" / "Assets"
@@ -1177,12 +1668,24 @@ def main() -> int:
 
     cooker_mtime = Path(__file__).resolve().stat().st_mtime
     cooked_ui = cook_ui_textures(assets_src, out_dir, cooker_mtime)
-    cooked_char = cook_player_character(assets_src, out_dir, cooker_mtime)
-    cooked_mobs = cook_monsters(assets_src, out_dir, cooker_mtime)
+
+    char_tex_arr = out_dir / "characters" / "textures.evtxarr1"
+    if not char_tex_arr.exists() or char_tex_arr.stat().st_mtime < cooker_mtime:
+        char_tex_registry: list[Path] = []
+        char_tex_map: dict[Path, int] = {}
+        cooked_char = cook_player_character(assets_src, out_dir, cooker_mtime, char_tex_registry, char_tex_map)
+        cooked_mobs = cook_monsters(assets_src, out_dir, cooker_mtime, char_tex_registry, char_tex_map)
+        (out_dir / "characters").mkdir(parents=True, exist_ok=True)
+        _write_evtxarr1(char_tex_arr, char_tex_registry, 512, 512)
+    else:
+        cooked_char = cook_player_character(assets_src, out_dir, cooker_mtime)
+        cooked_mobs = cook_monsters(assets_src, out_dir, cooker_mtime)
+
     cooked_items = cook_rpg_items(assets_src, out_dir, cooker_mtime)
     cooked_nature = cook_nature(assets_src, out_dir, cooker_mtime)
     cooked_village = cook_village(assets_src, out_dir, cooker_mtime)
-    print(f"[AssetCooker] Concluído (UI={cooked_ui}, PlayerChar={cooked_char}, Mobs={cooked_mobs}, Items={cooked_items}, Nature={cooked_nature}, Village={cooked_village}, out={out_dir})")
+    cooked_pbr = cook_pbr(assets_src, out_dir, cooker_mtime)
+    print(f"[AssetCooker] Concluído (UI={cooked_ui}, PlayerChar={cooked_char}, Mobs={cooked_mobs}, Items={cooked_items}, Nature={cooked_nature}, Village={cooked_village}, PBR={cooked_pbr}, out={out_dir})")
     return 0
 
 

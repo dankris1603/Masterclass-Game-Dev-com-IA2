@@ -11,6 +11,8 @@ pub enum EnemyArchetype {
     Blob,
     Flying,
     Big,
+    Spider,
+    BlackDragon,
 }
 
 impl EnemyArchetype {
@@ -19,6 +21,8 @@ impl EnemyArchetype {
             EnemyArchetype::Blob => 0,
             EnemyArchetype::Flying => 1,
             EnemyArchetype::Big => 2,
+            EnemyArchetype::Spider => 3,
+            EnemyArchetype::BlackDragon => 4,
         }
     }
 
@@ -27,6 +31,8 @@ impl EnemyArchetype {
             EnemyArchetype::Blob => "mob_blob.evch",
             EnemyArchetype::Flying => "mob_flying.evch",
             EnemyArchetype::Big => "mob_big.evch",
+            EnemyArchetype::Spider => "mob_spider.evch",
+            EnemyArchetype::BlackDragon => "mob_black_dragon.evch",
         }
     }
 
@@ -35,6 +41,8 @@ impl EnemyArchetype {
             EnemyArchetype::Blob => 0.0058,
             EnemyArchetype::Flying => 0.0072,
             EnemyArchetype::Big => 0.0065,
+            EnemyArchetype::Spider => 0.018,
+            EnemyArchetype::BlackDragon => 0.00035,
         }
     }
 
@@ -43,6 +51,25 @@ impl EnemyArchetype {
             EnemyArchetype::Blob => 0.0,
             EnemyArchetype::Flying => 0.35,
             EnemyArchetype::Big => 0.0,
+            EnemyArchetype::Spider => 0.0,
+            EnemyArchetype::BlackDragon => 0.25,
+        }
+    }
+
+    pub fn yaw_offset(self) -> f32 {
+        match self {
+            EnemyArchetype::Spider => std::f32::consts::PI,
+            _ => 0.0,
+        }
+    }
+
+    pub fn body_radius(self) -> f32 {
+        match self {
+            EnemyArchetype::Blob => 0.65,
+            EnemyArchetype::Flying => 0.95,
+            EnemyArchetype::Big => 1.00,
+            EnemyArchetype::Spider => 1.25,
+            EnemyArchetype::BlackDragon => 1.65,
         }
     }
 }
@@ -76,11 +103,11 @@ pub struct EnemyClipSet {
 impl EnemyClipSet {
     pub fn from_asset(asset: &CharacterAsset) -> Self {
         Self {
-            idle: asset.find_clip(&["|flying_idle", "|idle", "idle"]),
-            move_clip: asset.find_clip(&["|run", "|fast_flying", "|walk", "run", "walk", "flying"]),
-            attack: asset.find_clip(&["|weapon", "|bite_front", "|headbutt", "|punch", "attack", "bite", "punch"]),
+            idle: asset.find_clip(&["|flying_idle", "|idle", "idle", "warte_pose", "idel_new"]),
+            move_clip: asset.find_clip(&["run_ani_vor", "walk_ani_vor", "|run", "|fast_flying", "|walk", "fly_new", "run_new", "walk_new", "run", "walk", "flying"]),
+            attack: asset.find_clip(&["|weapon", "|bite_front", "|headbutt", "|punch", "|attack", "run_new", "attack", "bite", "punch"]),
             hit: asset.find_clip(&["|hitreact", "|hitrecieve", "hit"]),
-            death: asset.find_clip(&["|death", "death"]),
+            death: asset.find_clip(&["|death", "|die", "death", "die"]),
         }
     }
 
@@ -178,7 +205,7 @@ impl EnemyObject {
             is_aggressive,
             provoked: false,
             detect_radius: cfg.detect_radius,
-            attack_range: cfg.attack_range,
+            attack_range: cfg.attack_range.max(cfg.archetype.body_radius() + 0.65),
             patrol_radius: cfg.patrol_radius,
             xp_reward: cfg.xp_reward,
             coin_reward: cfg.coin_reward,
@@ -216,7 +243,7 @@ impl EnemyObject {
     pub fn model_matrix(&self) -> Mat4 {
         let s = self.archetype.scale();
         Mat4::from_translation(self.position)
-            * Mat4::from_rotation_y(self.facing_yaw)
+            * Mat4::from_rotation_y(self.facing_yaw + self.archetype.yaw_offset())
             * Mat4::from_scale(Vec3::splat(s))
     }
 
@@ -225,6 +252,8 @@ impl EnemyObject {
             EnemyArchetype::Blob => 1.35,
             EnemyArchetype::Flying => 2.15,
             EnemyArchetype::Big => 2.25,
+            EnemyArchetype::Spider => 1.15,
+            EnemyArchetype::BlackDragon => 2.40,
         };
         self.position + Vec3::new(0.0, h, 0.0)
     }
@@ -368,7 +397,8 @@ impl EnemyObject {
                 }
             }
             EnemyAiState::Chase => {
-                if dist_to_player > 0.01 {
+                let contact_dist = self.archetype.body_radius() + 0.52;
+                if dist_to_player > contact_dist && dist_to_player > 0.01 {
                     move_vec = (to_player / dist_to_player) * self.move_speed;
                 }
             }

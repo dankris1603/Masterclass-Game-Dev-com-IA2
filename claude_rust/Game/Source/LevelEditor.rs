@@ -243,6 +243,18 @@ impl LevelEditor {
             buf.extend_from_slice(&b.yaw.to_le_bytes());
             buf.extend_from_slice(&b.scale.to_le_bytes());
         }
+        buf.extend_from_slice(b"EVPBRO01");
+        buf.extend_from_slice(&(scene.pbr_objects.len() as u32).to_le_bytes());
+        for p in &scene.pbr_objects {
+            let id_bytes = p.model_id.as_bytes();
+            buf.extend_from_slice(&(id_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(id_bytes);
+            buf.extend_from_slice(&p.position.x.to_le_bytes());
+            buf.extend_from_slice(&p.position.y.to_le_bytes());
+            buf.extend_from_slice(&p.position.z.to_le_bytes());
+            buf.extend_from_slice(&p.yaw.to_le_bytes());
+            buf.extend_from_slice(&p.scale.to_le_bytes());
+        }
         fs::write(path, buf)
     }
 
@@ -375,6 +387,31 @@ impl LevelEditor {
                 let scale = read_f32(&data, &mut off)?;
                 if let Some(idx) = scene.find_village_model_index(&slug) {
                     scene.spawn_building(idx, Vec3::new(x, y, z), yaw, scale);
+                }
+            }
+        }
+
+        // Assets Realistas PBR (opcional para retrocompatibilidade)
+        if off + 12 <= data.len() && &data[off..off + 8] == b"EVPBRO01" {
+            off += 8;
+            let p_count = read_u32(&data, &mut off)? as usize;
+            for mut old in scene.pbr_objects.drain(..) {
+                old.despawn(&mut scene.physics);
+            }
+            for _ in 0..p_count {
+                let id_len = read_u16(&data, &mut off)? as usize;
+                if off + id_len + 20 > data.len() {
+                    break;
+                }
+                let slug = String::from_utf8_lossy(&data[off..off + id_len]).into_owned();
+                off += id_len;
+                let x = read_f32(&data, &mut off)?;
+                let y = read_f32(&data, &mut off)?;
+                let z = read_f32(&data, &mut off)?;
+                let yaw = read_f32(&data, &mut off)?;
+                let scale = read_f32(&data, &mut off)?;
+                if let Some(idx) = scene.find_pbr_model_index(&slug) {
+                    scene.spawn_pbr_object(idx, Vec3::new(x, y, z), yaw, scale);
                 }
             }
         }
@@ -560,6 +597,24 @@ impl LevelEditor {
                             65.0 + lvl as f32 * 12.0,
                             20 + lvl * 5,
                             Some(ItemType::BattleAxe),
+                        ),
+                        EnemyArchetype::Spider => (
+                            "Aranha Editada",
+                            90.0 + lvl as f32 * 16.0,
+                            13.0 + lvl as f32 * 2.4,
+                            4.4,
+                            55.0 + lvl as f32 * 10.0,
+                            15 + lvl * 4,
+                            Some(ItemType::HealthPotion),
+                        ),
+                        EnemyArchetype::BlackDragon => (
+                            "Dragão Negro Editado",
+                            200.0 + lvl as f32 * 28.0,
+                            22.0 + lvl as f32 * 3.5,
+                            5.0,
+                            140.0 + lvl as f32 * 18.0,
+                            40 + lvl * 8,
+                            Some(ItemType::RangerArmor),
                         ),
                     };
                     scene.enemies.push(EnemyObject::spawn(
@@ -771,12 +826,14 @@ impl LevelEditor {
             }
             let y = scene.terrain.sample_height(x, z);
             let roll = self.next_rand();
-            let arch = if roll < 0.50 {
+            let arch = if roll < 0.40 {
                 EnemyArchetype::Blob
-            } else if roll < 0.80 {
+            } else if roll < 0.65 {
                 EnemyArchetype::Flying
-            } else {
+            } else if roll < 0.85 {
                 EnemyArchetype::Big
+            } else {
+                EnemyArchetype::Spider
             };
             let lvl = (self.enemy_level + (placed as u32 % 3)).clamp(1, 30);
             let (name, hp, dmg, spd, xp, coins, drop) = match arch {
@@ -806,6 +863,24 @@ impl LevelEditor {
                     65.0 + lvl as f32 * 12.0,
                     20 + lvl * 5,
                     Some(ItemType::BattleAxe),
+                ),
+                EnemyArchetype::Spider => (
+                    "Aranha Errante",
+                    90.0 + lvl as f32 * 14.0,
+                    12.0 + lvl as f32 * 2.2,
+                    4.4,
+                    50.0 + lvl as f32 * 9.0,
+                    14 + lvl * 3,
+                    Some(ItemType::HealthPotion),
+                ),
+                EnemyArchetype::BlackDragon => (
+                    "Dragão Negro",
+                    200.0 + lvl as f32 * 25.0,
+                    22.0 + lvl as f32 * 3.2,
+                    5.0,
+                    140.0 + lvl as f32 * 15.0,
+                    40 + lvl * 6,
+                    Some(ItemType::RangerArmor),
                 ),
             };
             let seed = self.rng;
@@ -1203,6 +1278,8 @@ impl LevelEditor {
                                     (EnemyArchetype::Blob, "Slime Rosa (Blob)", [205, 88, 148]),
                                     (EnemyArchetype::Flying, "Dragão Jovem (Flying)", [195, 118, 52]),
                                     (EnemyArchetype::Big, "Orc Guerreiro (Big)", [102, 165, 78]),
+                                    (EnemyArchetype::Spider, "Aranha Gigante (Spider)", [78, 62, 54]),
+                                    (EnemyArchetype::BlackDragon, "Dragão Negro", [44, 42, 52]),
                                 ];
                                 for (cat, label, [r, g, b]) in cats {
                                     ui.horizontal(|ui| {

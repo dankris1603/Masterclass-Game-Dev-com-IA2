@@ -11,6 +11,7 @@ use winit::window::Window;
 use crate::character_asset::{MAX_BONES, SkinnedVertex};
 use crate::game_objects::nature_object::NatureKind;
 use crate::item::ItemType;
+use crate::pbr_model_asset::{PbrModelAsset, PbrTextureSet, PbrVertex};
 use crate::render_culling::{Frustum, OptConfig, RenderStats};
 use crate::scene::Scene;
 use crate::static_model_asset::StaticModelAsset;
@@ -22,6 +23,7 @@ const MAX_SKINNED_DRAWS: usize = 64;
 const MAX_ENEMY_INSTANCES: usize = 1024;
 const MAX_NATURE_DRAWS: usize = 2048;
 const MAX_BUILDING_DRAWS: usize = 1024;
+const MAX_PBR_DRAWS: usize = 512;
 const MODEL_STRIDE: usize = 256;
 const BONE_STRIDE: usize = MAX_BONES * 64;
 
@@ -164,27 +166,27 @@ impl SkinnedInstanceRaw {
             attributes: &[
                 wgpu::VertexAttribute {
                     offset: 0,
-                    shader_location: 5,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 16,
-                    shader_location: 6,
-                    format: wgpu::VertexFormat::Float32x4,
-                },
-                wgpu::VertexAttribute {
-                    offset: 32,
                     shader_location: 7,
                     format: wgpu::VertexFormat::Float32x4,
                 },
                 wgpu::VertexAttribute {
-                    offset: 48,
+                    offset: 16,
                     shader_location: 8,
                     format: wgpu::VertexFormat::Float32x4,
                 },
                 wgpu::VertexAttribute {
-                    offset: 64,
+                    offset: 32,
                     shader_location: 9,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 48,
+                    shader_location: 10,
+                    format: wgpu::VertexFormat::Float32x4,
+                },
+                wgpu::VertexAttribute {
+                    offset: 64,
+                    shader_location: 11,
                     format: wgpu::VertexFormat::Uint32,
                 },
             ],
@@ -304,6 +306,52 @@ fn textured_shadow_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
     }
 }
 
+fn pbr_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<PbrVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[
+            wgpu::VertexAttribute {
+                offset: 0,
+                shader_location: 0,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 12,
+                shader_location: 1,
+                format: wgpu::VertexFormat::Float32x3,
+            },
+            wgpu::VertexAttribute {
+                offset: 24,
+                shader_location: 2,
+                format: wgpu::VertexFormat::Float32x4,
+            },
+            wgpu::VertexAttribute {
+                offset: 40,
+                shader_location: 3,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 48,
+                shader_location: 4,
+                format: wgpu::VertexFormat::Uint32,
+            },
+        ],
+    }
+}
+
+fn pbr_shadow_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
+    wgpu::VertexBufferLayout {
+        array_stride: std::mem::size_of::<PbrVertex>() as wgpu::BufferAddress,
+        step_mode: wgpu::VertexStepMode::Vertex,
+        attributes: &[wgpu::VertexAttribute {
+            offset: 0,
+            shader_location: 0,
+            format: wgpu::VertexFormat::Float32x3,
+        }],
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct SceneUniform {
@@ -363,6 +411,16 @@ fn skinned_vertex_layout() -> wgpu::VertexBufferLayout<'static> {
                 shader_location: 4,
                 format: wgpu::VertexFormat::Float32x4,
             },
+            wgpu::VertexAttribute {
+                offset: 68,
+                shader_location: 5,
+                format: wgpu::VertexFormat::Float32x2,
+            },
+            wgpu::VertexAttribute {
+                offset: 76,
+                shader_location: 6,
+                format: wgpu::VertexFormat::Uint32,
+            },
         ],
     }
 }
@@ -414,12 +472,26 @@ pub struct Renderer {
     village_tex_bgl: wgpu::BindGroupLayout,
     village_sampler: wgpu::Sampler,
     village_tex_bind_group: wgpu::BindGroup,
+    nature_tex_bind_group: wgpu::BindGroup,
+    char_tex_bind_group: wgpu::BindGroup,
     village_meshes: Vec<MeshGpu>,
     village_bounds: Vec<(Vec3, f32)>,
     building_instance_buffer: wgpu::Buffer,
     building_shadow_buffers: [wgpu::Buffer; CASCADE_COUNT],
     main_building_scratch: Vec<(usize, Mat4)>,
     shadow_building_scratch: Vec<(usize, Mat4)>,
+
+    pbr_shadow_pipeline: wgpu::RenderPipeline,
+    pbr_pipeline: wgpu::RenderPipeline,
+    pbr_tex_bgl: wgpu::BindGroupLayout,
+    pbr_sampler: wgpu::Sampler,
+    pbr_meshes: Vec<MeshGpu>,
+    pbr_tex_bind_groups: Vec<wgpu::BindGroup>,
+    pbr_bounds: Vec<(Vec3, f32)>,
+    pbr_instance_buffer: wgpu::Buffer,
+    pbr_shadow_buffers: [wgpu::Buffer; CASCADE_COUNT],
+    main_pbr_scratch: Vec<(usize, Mat4)>,
+    shadow_pbr_scratch: Vec<(usize, Mat4)>,
 
     light_uniform_buffer: wgpu::Buffer,
     light_bind_group: wgpu::BindGroup,
@@ -448,9 +520,10 @@ pub struct Renderer {
     outfit_ranger_mesh: Option<MeshGpu>,
     outfit_female_peasant_mesh: Option<MeshGpu>,
     outfit_female_ranger_mesh: Option<MeshGpu>,
-    enemy_meshes: [Option<MeshGpu>; 3],
+    enemy_meshes: [Option<MeshGpu>; 5],
     item_meshes: [MeshGpu; 6],
     nature_meshes: Vec<Option<MeshGpu>>,
+    grass_mesh: Option<MeshGpu>,
 
     grass_compute_pipeline: wgpu::ComputePipeline,
     grass_compute_bind_group: wgpu::BindGroup,
@@ -996,7 +1069,7 @@ impl Renderer {
         let skinned_instanced_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Skinned Instanced Layout"),
-                bind_group_layouts: &[&scene_bgl, &enemy_bones_bgl],
+                bind_group_layouts: &[&scene_bgl, &enemy_bones_bgl, &village_tex_bgl],
                 push_constant_ranges: &[],
             });
         let skinned_instanced_pipeline =
@@ -1086,6 +1159,22 @@ impl Renderer {
             &village_sampler,
             scene.village_textures.as_ref(),
         );
+        let nature_tex_arr = VillageTextureArray::load_rel("nature/textures.evtxarr1");
+        let nature_tex_bind_group = Self::create_village_tex_bind_group(
+            &device,
+            &queue,
+            &village_tex_bgl,
+            &village_sampler,
+            nature_tex_arr.as_ref(),
+        );
+        let char_tex_arr = VillageTextureArray::load_rel("characters/textures.evtxarr1");
+        let char_tex_bind_group = Self::create_village_tex_bind_group(
+            &device,
+            &queue,
+            &village_tex_bgl,
+            &village_sampler,
+            char_tex_arr.as_ref(),
+        );
         let building_buf_size = (MAX_BUILDING_DRAWS * std::mem::size_of::<InstanceRaw>()) as u64;
         let building_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Building Instance Buffer"),
@@ -1103,6 +1192,163 @@ impl Renderer {
         });
         let (village_meshes, village_bounds) =
             Self::build_village_meshes(&device, &scene.village_models);
+
+        let pbr_tex_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("PBR Texture BGL"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pbr_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("PBR Sampler"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let pbr_shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("PBR Shadow Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/pbr_shadow.wgsl").into()),
+        });
+        let pbr_main_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("PBR Instanced Shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/pbr_instanced.wgsl").into()),
+        });
+        let pbr_shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("PBR Shadow Layout"),
+            bind_group_layouts: &[&light_bgl],
+            push_constant_ranges: &[],
+        });
+        let pbr_shadow_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("PBR Shadow Pipeline"),
+            layout: Some(&pbr_shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &pbr_shadow_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[pbr_shadow_vertex_layout(), InstanceRaw::layout_loc5()],
+                compilation_options: Default::default(),
+            },
+            fragment: None,
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: Some(wgpu::Face::Front),
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::LessEqual,
+                stencil: Default::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 2.0,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let pbr_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("PBR Main Layout"),
+            bind_group_layouts: &[&scene_bgl, &pbr_tex_bgl],
+            push_constant_ranges: &[],
+        });
+        let pbr_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("PBR Instanced Pipeline"),
+            layout: Some(&pbr_pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &pbr_main_shader,
+                entry_point: Some("vs_main"),
+                buffers: &[pbr_vertex_layout(), InstanceRaw::layout_loc5()],
+                compilation_options: Default::default(),
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &pbr_main_shader,
+                entry_point: Some("fs_main"),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::REPLACE),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+                compilation_options: Default::default(),
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: true,
+                depth_compare: wgpu::CompareFunction::Less,
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+            multisample: Default::default(),
+            multiview: None,
+            cache: None,
+        });
+        let pbr_buf_size = (MAX_PBR_DRAWS * std::mem::size_of::<InstanceRaw>()) as u64;
+        let pbr_instance_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("PBR Instance Buffer"),
+            size: pbr_buf_size,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let pbr_shadow_buffers = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("PBR Shadow Instance Buffer {i}")),
+                size: pbr_buf_size,
+                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        let (pbr_meshes, pbr_tex_bind_groups, pbr_bounds) = Self::build_pbr_gpu_assets(
+            &device,
+            &queue,
+            &pbr_tex_bgl,
+            &pbr_sampler,
+            &scene.pbr_models,
+            &scene.pbr_textures,
+        );
 
         let scene_uniform_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Scene Uniform Buffer"),
@@ -1191,6 +1437,8 @@ impl Renderer {
             scene.enemy_assets[0].as_ref().map(|a| Self::upload_skinned_mesh(&device, a)),
             scene.enemy_assets[1].as_ref().map(|a| Self::upload_skinned_mesh(&device, a)),
             scene.enemy_assets[2].as_ref().map(|a| Self::upload_skinned_mesh(&device, a)),
+            scene.enemy_assets[3].as_ref().map(|a| Self::upload_skinned_mesh(&device, a)),
+            scene.enemy_assets[4].as_ref().map(|a| Self::upload_skinned_mesh(&device, a)),
         ];
 
         let bones_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1256,7 +1504,7 @@ impl Renderer {
 
         let skinned_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("Skinned Layout"),
-            bind_group_layouts: &[&scene_bgl, &model_bgl, &bones_bgl],
+            bind_group_layouts: &[&scene_bgl, &model_bgl, &bones_bgl, &village_tex_bgl],
             push_constant_ranges: &[],
         });
         let skinned_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1360,7 +1608,7 @@ impl Renderer {
             .iter()
             .enumerate()
             .map(|(idx, &kind)| {
-                StaticModelAsset::load_rel(kind.asset_rel_path()).map(|m| {
+                TexturedModelAsset::load_rel(kind.asset_rel_path()).map(|m| {
                     if idx < TREE_KIND_COUNT {
                         let mut min_y = f32::MAX;
                         let mut max_y = f32::MIN;
@@ -1376,10 +1624,26 @@ impl Renderer {
                             height: (max_y - min_y).max(1.0),
                         };
                     }
-                    Self::upload_static_mesh(&device, &m)
+                    let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Nature Textured VB"),
+                        contents: bytemuck::cast_slice(&m.vertices),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Nature Textured IB"),
+                        contents: bytemuck::cast_slice(&m.indices),
+                        usage: wgpu::BufferUsages::INDEX,
+                    });
+                    MeshGpu {
+                        vertex_buffer,
+                        index_buffer,
+                        num_indices: m.indices.len() as u32,
+                    }
                 })
             })
             .collect();
+        let grass_mesh = StaticModelAsset::load_rel(NatureKind::GrassShort.asset_rel_path())
+            .map(|m| Self::upload_static_mesh(&device, &m));
 
         // --- Grama Procedural (Compute Shader + DrawIndirect) ---
         let grass_params_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1568,11 +1832,10 @@ impl Renderer {
             &device,
             &queue,
             format,
-            &main_pipeline,
+            &textured_pipeline,
             &scene_uniform_buffer,
             &scene_bind_group,
-            &dynamic_model_buffer,
-            &dynamic_model_bind_group,
+            &nature_tex_bind_group,
             &nature_meshes,
             &tree_billboard_info,
             &billboard_atlas,
@@ -1734,12 +1997,25 @@ impl Renderer {
             village_tex_bgl,
             village_sampler,
             village_tex_bind_group,
+            nature_tex_bind_group,
+            char_tex_bind_group,
             village_meshes,
             village_bounds,
             building_instance_buffer,
             building_shadow_buffers,
             main_building_scratch: Vec::with_capacity(MAX_BUILDING_DRAWS),
             shadow_building_scratch: Vec::with_capacity(MAX_BUILDING_DRAWS),
+            pbr_shadow_pipeline,
+            pbr_pipeline,
+            pbr_tex_bgl,
+            pbr_sampler,
+            pbr_meshes,
+            pbr_tex_bind_groups,
+            pbr_bounds,
+            pbr_instance_buffer,
+            pbr_shadow_buffers,
+            main_pbr_scratch: Vec::with_capacity(MAX_PBR_DRAWS),
+            shadow_pbr_scratch: Vec::with_capacity(MAX_PBR_DRAWS),
             light_uniform_buffer,
             light_bind_group,
             scene_uniform_buffer,
@@ -1764,6 +2040,7 @@ impl Renderer {
             enemy_meshes,
             item_meshes,
             nature_meshes,
+            grass_mesh,
             grass_compute_pipeline,
             grass_compute_bind_group,
             grass_render_pipeline,
@@ -1803,6 +2080,186 @@ impl Renderer {
         let (meshes, bounds) = Self::build_village_meshes(&self.device, models);
         self.village_meshes = meshes;
         self.village_bounds = bounds;
+    }
+
+    pub fn upload_pbr_assets(&mut self, models: &[PbrModelAsset], tex_sets: &[PbrTextureSet]) {
+        let (meshes, bgs, bounds) = Self::build_pbr_gpu_assets(
+            &self.device,
+            &self.queue,
+            &self.pbr_tex_bgl,
+            &self.pbr_sampler,
+            models,
+            tex_sets,
+        );
+        self.pbr_meshes = meshes;
+        self.pbr_tex_bind_groups = bgs;
+        self.pbr_bounds = bounds;
+    }
+
+    fn upload_rgba_with_mips(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+        format: wgpu::TextureFormat,
+    ) -> wgpu::TextureView {
+        let w0 = width.max(1);
+        let h0 = height.max(1);
+        let mip_count = (w0.max(h0) as f32).log2().floor() as u32 + 1;
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: w0,
+                height: h0,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: mip_count,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+
+        let mut cur_w = w0 as usize;
+        let mut cur_h = h0 as usize;
+        let mut cur_data = rgba.to_vec();
+        for mip in 0..mip_count {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: mip,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &cur_data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some((cur_w * 4) as u32),
+                    rows_per_image: Some(cur_h as u32),
+                },
+                wgpu::Extent3d {
+                    width: cur_w as u32,
+                    height: cur_h as u32,
+                    depth_or_array_layers: 1,
+                },
+            );
+            if cur_w == 1 && cur_h == 1 {
+                break;
+            }
+            let next_w = (cur_w / 2).max(1);
+            let next_h = (cur_h / 2).max(1);
+            let mut next_data = vec![0u8; next_w * next_h * 4];
+            for y in 0..next_h {
+                for x in 0..next_w {
+                    let sx = (x * 2).min(cur_w - 1);
+                    let sy = (y * 2).min(cur_h - 1);
+                    let sx1 = (sx + 1).min(cur_w - 1);
+                    let sy1 = (sy + 1).min(cur_h - 1);
+                    let i00 = (sy * cur_w + sx) * 4;
+                    let i10 = (sy * cur_w + sx1) * 4;
+                    let i01 = (sy1 * cur_w + sx) * 4;
+                    let i11 = (sy1 * cur_w + sx1) * 4;
+                    let out = (y * next_w + x) * 4;
+                    for c in 0..4 {
+                        let avg = (cur_data[i00 + c] as u32
+                            + cur_data[i10 + c] as u32
+                            + cur_data[i01 + c] as u32
+                            + cur_data[i11 + c] as u32)
+                            / 4;
+                        next_data[out + c] = avg as u8;
+                    }
+                }
+            }
+            cur_w = next_w;
+            cur_h = next_h;
+            cur_data = next_data;
+        }
+        tex.create_view(&wgpu::TextureViewDescriptor::default())
+    }
+
+    fn build_pbr_gpu_assets(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bgl: &wgpu::BindGroupLayout,
+        sampler: &wgpu::Sampler,
+        models: &[PbrModelAsset],
+        tex_sets: &[PbrTextureSet],
+    ) -> (Vec<MeshGpu>, Vec<wgpu::BindGroup>, Vec<(Vec3, f32)>) {
+        let mut meshes = Vec::with_capacity(models.len());
+        let mut bgs = Vec::with_capacity(models.len());
+        let mut bounds = Vec::with_capacity(models.len());
+        for (m, ts) in models.iter().zip(tex_sets.iter()) {
+            let vertex_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("PBR Model VB"),
+                contents: bytemuck::cast_slice(&m.vertices),
+                usage: wgpu::BufferUsages::VERTEX,
+            });
+            let index_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some("PBR Model IB"),
+                contents: bytemuck::cast_slice(&m.indices),
+                usage: wgpu::BufferUsages::INDEX,
+            });
+            meshes.push(MeshGpu {
+                vertex_buffer,
+                index_buffer,
+                num_indices: m.indices.len() as u32,
+            });
+            bounds.push((Vec3::from_array(m.center_offset), m.bounding_radius.max(0.5)));
+
+            let albedo_v = Self::upload_rgba_with_mips(
+                device,
+                queue,
+                "PBR Albedo",
+                ts.width,
+                ts.height,
+                &ts.albedo_rgba,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            );
+            let normal_v = Self::upload_rgba_with_mips(
+                device,
+                queue,
+                "PBR Normal",
+                ts.width,
+                ts.height,
+                &ts.normal_rgba,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            let arm_v = Self::upload_rgba_with_mips(
+                device,
+                queue,
+                "PBR ARM",
+                ts.width,
+                ts.height,
+                &ts.arm_rgba,
+                wgpu::TextureFormat::Rgba8Unorm,
+            );
+            bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("PBR Tex BG"),
+                layout: bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(&albedo_v),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&normal_v),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&arm_v),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: wgpu::BindingResource::Sampler(sampler),
+                    },
+                ],
+            }));
+        }
+        (meshes, bgs, bounds)
     }
 
     fn create_village_tex_bind_group(
@@ -1935,11 +2392,10 @@ impl Renderer {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         format: wgpu::TextureFormat,
-        main_pipeline: &wgpu::RenderPipeline,
+        textured_pipeline: &wgpu::RenderPipeline,
         scene_uniform_buffer: &wgpu::Buffer,
         scene_bind_group: &wgpu::BindGroup,
-        dynamic_model_buffer: &wgpu::Buffer,
-        dynamic_model_bind_group: &wgpu::BindGroup,
+        nature_tex_bind_group: &wgpu::BindGroup,
         nature_meshes: &[Option<MeshGpu>],
         tree_info: &[TreeBillboardInfo; TREE_KIND_COUNT],
         billboard_atlas: &wgpu::Texture,
@@ -2022,14 +2478,6 @@ impl Renderer {
             cache: None,
         });
 
-        queue.write_buffer(
-            dynamic_model_buffer,
-            0,
-            bytemuck::bytes_of(&ModelUniform {
-                model: Mat4::IDENTITY.to_cols_array_2d(),
-            }),
-        );
-
         for k in 0..TREE_KIND_COUNT {
             let Some(Some(mesh)) = nature_meshes.get(k) else {
                 continue;
@@ -2090,10 +2538,19 @@ impl Renderer {
                         timestamp_writes: None,
                         occlusion_query_set: None,
                     });
-                    pass.set_pipeline(main_pipeline);
+                    let identity_inst = InstanceRaw {
+                        model: Mat4::IDENTITY.to_cols_array_2d(),
+                    };
+                    let identity_inst_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                        label: Some("Billboard Bake Identity Inst"),
+                        contents: bytemuck::bytes_of(&identity_inst),
+                        usage: wgpu::BufferUsages::VERTEX,
+                    });
+                    pass.set_pipeline(textured_pipeline);
                     pass.set_bind_group(0, scene_bind_group, &[]);
-                    pass.set_bind_group(1, dynamic_model_bind_group, &[0]);
+                    pass.set_bind_group(1, nature_tex_bind_group, &[]);
                     pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                    pass.set_vertex_buffer(1, identity_inst_buf.slice(..));
                     pass.set_index_buffer(mesh.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
                     pass.draw_indexed(0..mesh.num_indices, 0, 0..1);
                 }
@@ -2783,9 +3240,8 @@ impl Renderer {
 
         if opt.grass_compute {
             let grass_indices = self
-                .nature_meshes
-                .get(NatureKind::GrassShort.index())
-                .and_then(|m| m.as_ref())
+                .grass_mesh
+                .as_ref()
                 .map(|m| m.num_indices)
                 .unwrap_or(0);
             self.queue.write_buffer(
@@ -2951,6 +3407,76 @@ impl Renderer {
             }
         }
 
+        // Assets Realistas PBR (Main Pass + Shadow Cascades)
+        self.main_pbr_scratch.clear();
+        for p in &scene.pbr_objects {
+            if self.main_pbr_scratch.len() >= MAX_PBR_DRAWS {
+                break;
+            }
+            if p.model_index >= self.pbr_meshes.len() {
+                continue;
+            }
+            if opt.distance_culling && p.position.distance_squared(cam_pos) > cull_dist_sq {
+                continue;
+            }
+            let (local_c, local_r) = self.pbr_bounds[p.model_index];
+            let m = p.model_matrix();
+            let world_c = (m * local_c.extend(1.0)).truncate();
+            let world_r = local_r * p.scale;
+            if opt.frustum_culling && !cam_frustum.intersects_sphere(world_c, world_r) {
+                continue;
+            }
+            self.main_pbr_scratch.push((p.model_index, m));
+        }
+        let main_pbr_batches = if !self.main_pbr_scratch.is_empty() {
+            let batches = Self::build_instanced_batches_into(
+                &mut self.main_pbr_scratch,
+                &mut self.instance_raw_scratch,
+            );
+            self.queue.write_buffer(
+                &self.pbr_instance_buffer,
+                0,
+                bytemuck::cast_slice(&self.instance_raw_scratch),
+            );
+            batches
+        } else {
+            Vec::new()
+        };
+
+        let mut shadow_pbr_batches: [Vec<(usize, u32, u32)>; CASCADE_COUNT] =
+            [Vec::new(), Vec::new(), Vec::new()];
+        for c in 0..active_cascades {
+            self.shadow_pbr_scratch.clear();
+            for p in &scene.pbr_objects {
+                if self.shadow_pbr_scratch.len() >= MAX_PBR_DRAWS {
+                    break;
+                }
+                if p.model_index >= self.pbr_meshes.len() {
+                    continue;
+                }
+                let (local_c, local_r) = self.pbr_bounds[p.model_index];
+                let m = p.model_matrix();
+                let world_c = (m * local_c.extend(1.0)).truncate();
+                let world_r = local_r * p.scale;
+                if opt.frustum_culling && !cascade_frustums[c].intersects_sphere(world_c, world_r) {
+                    continue;
+                }
+                self.shadow_pbr_scratch.push((p.model_index, m));
+            }
+            if !self.shadow_pbr_scratch.is_empty() {
+                let batches = Self::build_instanced_batches_into(
+                    &mut self.shadow_pbr_scratch,
+                    &mut self.instance_raw_scratch,
+                );
+                self.queue.write_buffer(
+                    &self.pbr_shadow_buffers[c],
+                    0,
+                    bytemuck::cast_slice(&self.instance_raw_scratch),
+                );
+                shadow_pbr_batches[c] = batches;
+            }
+        }
+
         let mut stats = self.render_view_internal(
             window,
             view_proj,
@@ -2972,6 +3498,8 @@ impl Renderer {
             &shadow_nature_batches,
             &main_building_batches,
             &shadow_building_batches,
+            &main_pbr_batches,
+            &shadow_pbr_batches,
             billboard_count,
             scene.player.inventory.equipped_armor,
             egui_ctx,
@@ -3035,6 +3563,8 @@ impl Renderer {
             &empty_batches,
             &[],
             &empty_batches,
+            &[],
+            &empty_batches,
             0,
             Some(ItemType::PeasantArmor),
             egui_ctx,
@@ -3066,6 +3596,8 @@ impl Renderer {
         shadow_nature_batches: &[Vec<(usize, u32, u32)>; CASCADE_COUNT],
         main_building_batches: &[(usize, u32, u32)],
         shadow_building_batches: &[Vec<(usize, u32, u32)>; CASCADE_COUNT],
+        main_pbr_batches: &[(usize, u32, u32)],
+        shadow_pbr_batches: &[Vec<(usize, u32, u32)>; CASCADE_COUNT],
         billboard_count: usize,
         equipped_armor: Option<ItemType>,
         egui_ctx: &egui::Context,
@@ -3191,7 +3723,7 @@ impl Renderer {
 
             if opt.gpu_instancing {
                 if !shadow_nature_batches[c].is_empty() {
-                    shadow_pass.set_pipeline(&self.instanced_shadow_pipeline);
+                    shadow_pass.set_pipeline(&self.textured_shadow_pipeline);
                     shadow_pass.set_bind_group(0, &self.light_bind_group, &[light_offset]);
                     shadow_pass.set_vertex_buffer(1, self.shadow_instance_buffers[c].slice(..));
                     for &(kind_idx, start, count) in &shadow_nature_batches[c] {
@@ -3235,6 +3767,23 @@ impl Renderer {
                 shadow_pass.set_vertex_buffer(1, self.building_shadow_buffers[c].slice(..));
                 for &(mdl_idx, start, count) in &shadow_building_batches[c] {
                     if let Some(mesh) = self.village_meshes.get(mdl_idx) {
+                        shadow_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        shadow_pass.set_index_buffer(
+                            mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        shadow_pass.draw_indexed(0..mesh.num_indices, 0, start..(start + count));
+                        draw_calls += 1;
+                    }
+                }
+            }
+
+            if !shadow_pbr_batches[c].is_empty() {
+                shadow_pass.set_pipeline(&self.pbr_shadow_pipeline);
+                shadow_pass.set_bind_group(0, &self.light_bind_group, &[light_offset]);
+                shadow_pass.set_vertex_buffer(1, self.pbr_shadow_buffers[c].slice(..));
+                for &(mdl_idx, start, count) in &shadow_pbr_batches[c] {
+                    if let Some(mesh) = self.pbr_meshes.get(mdl_idx) {
                         shadow_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
                         shadow_pass.set_index_buffer(
                             mesh.index_buffer.slice(..),
@@ -3407,8 +3956,9 @@ impl Renderer {
 
             if opt.gpu_instancing {
                 if !main_nature_batches.is_empty() {
-                    main_pass.set_pipeline(&self.instanced_pipeline);
+                    main_pass.set_pipeline(&self.textured_pipeline);
                     main_pass.set_bind_group(0, &self.scene_bind_group, &[]);
+                    main_pass.set_bind_group(1, &self.nature_tex_bind_group, &[]);
                     main_pass.set_vertex_buffer(1, self.nature_instance_buffer.slice(..));
                     for &(kind_idx, start, count) in main_nature_batches {
                         if let Some(Some(mesh)) = self.nature_meshes.get(kind_idx) {
@@ -3463,11 +4013,32 @@ impl Renderer {
                 }
             }
 
+            if !main_pbr_batches.is_empty() {
+                main_pass.set_pipeline(&self.pbr_pipeline);
+                main_pass.set_bind_group(0, &self.scene_bind_group, &[]);
+                main_pass.set_vertex_buffer(1, self.pbr_instance_buffer.slice(..));
+                for &(mdl_idx, start, count) in main_pbr_batches {
+                    if let (Some(mesh), Some(bg)) =
+                        (self.pbr_meshes.get(mdl_idx), self.pbr_tex_bind_groups.get(mdl_idx))
+                    {
+                        main_pass.set_bind_group(1, bg, &[]);
+                        main_pass.set_vertex_buffer(0, mesh.vertex_buffer.slice(..));
+                        main_pass.set_index_buffer(
+                            mesh.index_buffer.slice(..),
+                            wgpu::IndexFormat::Uint32,
+                        );
+                        main_pass.draw_indexed(0..mesh.num_indices, 0, start..(start + count));
+                        draw_calls += 1;
+                    }
+                }
+            }
+
             if let Some(ref skinned_mesh) = self.skinned_player_mesh {
                 main_pass.set_pipeline(&self.skinned_pipeline);
                 main_pass.set_bind_group(0, &self.scene_bind_group, &[]);
                 main_pass.set_bind_group(1, &self.dynamic_model_bind_group, &[MODEL_STRIDE as u32]);
                 main_pass.set_bind_group(2, &self.bones_bind_group, &[0]);
+                main_pass.set_bind_group(3, &self.char_tex_bind_group, &[]);
                 main_pass.set_vertex_buffer(0, skinned_mesh.vertex_buffer.slice(..));
                 main_pass.set_index_buffer(
                     skinned_mesh.index_buffer.slice(..),
@@ -3504,6 +4075,7 @@ impl Renderer {
                 main_pass.set_pipeline(&self.skinned_instanced_pipeline);
                 main_pass.set_bind_group(0, &self.scene_bind_group, &[]);
                 main_pass.set_bind_group(1, &self.enemy_bones_bind_group, &[]);
+                main_pass.set_bind_group(2, &self.char_tex_bind_group, &[]);
                 main_pass.set_vertex_buffer(1, self.enemy_instance_buffer.slice(..));
                 for &(arch_idx, start, count) in enemy_main_batches {
                     if let Some(ref e_mesh) = self.enemy_meshes[arch_idx] {
@@ -3521,6 +4093,7 @@ impl Renderer {
             if !npc_draws.is_empty() {
                 main_pass.set_pipeline(&self.skinned_pipeline);
                 main_pass.set_bind_group(0, &self.scene_bind_group, &[]);
+                main_pass.set_bind_group(3, &self.char_tex_bind_group, &[]);
                 for &(kind_u8, bone_slot, model_slot, _, in_cam) in npc_draws {
                     if !in_cam {
                         continue;
@@ -3576,8 +4149,7 @@ impl Renderer {
             }
 
             if opt.grass_compute {
-                if let Some(Some(grass_mesh)) = self.nature_meshes.get(NatureKind::GrassShort.index())
-                {
+                if let Some(ref grass_mesh) = self.grass_mesh {
                     main_pass.set_pipeline(&self.grass_render_pipeline);
                     main_pass.set_bind_group(0, &self.scene_bind_group, &[]);
                     main_pass.set_vertex_buffer(0, grass_mesh.vertex_buffer.slice(..));

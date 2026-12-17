@@ -1028,6 +1028,10 @@ impl ApplicationHandler for App {
                                 &state.scene.village_models,
                                 state.scene.village_textures.as_ref(),
                             );
+                            state.renderer.upload_pbr_assets(
+                                &state.scene.pbr_models,
+                                &state.scene.pbr_textures,
+                            );
                             state.loading_step = 3;
                         }
                         _ => {

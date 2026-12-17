@@ -57,6 +57,23 @@ impl VillageTextureArray {
         Self::load(dir.join("textures.evtxarr1")).ok()
     }
 
+    pub fn load_rel(rel_path: &str) -> Option<Self> {
+        let candidates = [
+            Path::new("assets").join(rel_path),
+            Path::new("../Build/Development/assets").join(rel_path),
+            Path::new("../Build/Debug/assets").join(rel_path),
+            Path::new("../Build/Release/assets").join(rel_path),
+        ];
+        for p in candidates {
+            if p.exists() {
+                if let Ok(arr) = Self::load(p) {
+                    return Some(arr);
+                }
+            }
+        }
+        None
+    }
+
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read EVTXARR1: {}", e))?;
         if bytes.len() < 20 || &bytes[0..8] != b"EVTXARR1" {
@@ -114,6 +131,27 @@ impl VillageTextureArray {
 impl TexturedModelAsset {
     pub fn load<P: AsRef<Path>>(path: P) -> Result<Self, String> {
         let bytes = fs::read(path).map_err(|e| format!("Failed to read EVTXMDL1: {}", e))?;
+        Self::from_bytes(&bytes)
+    }
+
+    pub fn load_rel(rel_path: &str) -> Option<Self> {
+        let candidates = [
+            Path::new("assets").join(rel_path),
+            Path::new("../Build/Development/assets").join(rel_path),
+            Path::new("../Build/Debug/assets").join(rel_path),
+            Path::new("../Build/Release/assets").join(rel_path),
+        ];
+        for p in candidates {
+            if p.exists() {
+                if let Ok(m) = Self::load(p) {
+                    return Some(m);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
         if bytes.len() < 32 || &bytes[0..8] != b"EVTXMDL1" {
             return Err("Invalid EVTXMDL1 header".to_string());
         }

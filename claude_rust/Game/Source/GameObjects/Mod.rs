@@ -18,3 +18,5 @@ pub mod terrain_object;
 pub mod item_object;
 #[path = "BuildingObject.rs"]
 pub mod building_object;
+#[path = "PbrObject.rs"]
+pub mod pbr_object;
