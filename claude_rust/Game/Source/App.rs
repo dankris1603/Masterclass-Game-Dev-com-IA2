@@ -441,7 +441,12 @@ impl ApplicationHandler for App {
                         MouseScrollDelta::LineDelta(_, y) => y,
                         MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 30.0,
                     };
-                    if state.free_cam.active && !state.level_editor.active {
+                    if state.level_editor.active && state.level_editor.tool != crate::level_editor::EditorTool::Terrain {
+                        if !state.egui_ctx.is_pointer_over_area() {
+                            let step = if state.editor_fast { 90.0 } else { 15.0 };
+                            state.level_editor.rotate_preview(scroll_y.signum() * step);
+                        }
+                    } else if state.free_cam.active && !state.level_editor.active {
                         if !state.egui_ctx.is_pointer_over_area() {
                             state.free_cam.add_speed(scroll_y);
                         }
@@ -470,6 +475,17 @@ impl ApplicationHandler for App {
                             {
                                 let step = if state.editor_fast { -90.0 } else { -15.0 };
                                 state.asset_browser.rotate_building(step);
+                            }
+                        }
+                        KeyCode::KeyR => {
+                            if pressed
+                                && !event.repeat
+                                && state.mode == AppMode::Playing
+                                && state.level_editor.active
+                                && state.level_editor.tool != crate::level_editor::EditorTool::Terrain
+                            {
+                                let step = if state.editor_fast { 90.0 } else { 15.0 };
+                                state.level_editor.rotate_preview(step);
                             }
                         }
                         KeyCode::ShiftLeft | KeyCode::ShiftRight => state.editor_fast = pressed,
@@ -965,6 +981,17 @@ impl ApplicationHandler for App {
                         let opt = state.dev_tools.opt_config;
                         #[cfg(not(all(debug_assertions, feature = "dev-tools")))]
                         let opt = crate::render_culling::OptConfig::default();
+                        state.scene.editor_preview = if state.mode == AppMode::Playing {
+                            if state.level_editor.active {
+                                state.level_editor.current_preview()
+                            } else if state.asset_browser.open {
+                                state.asset_browser.current_preview()
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         state.renderer.render_frame(
                             &state.window,
                             &state.scene,

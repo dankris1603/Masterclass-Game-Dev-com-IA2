@@ -13,7 +13,7 @@ use crate::game_objects::nature_object::{NatureKind, NatureObject};
 use crate::game_objects::npc_object::{NPCObject, NpcKind};
 use crate::game_objects::terrain_object::BrushMode;
 use crate::item::ItemType;
-use crate::scene::Scene;
+use crate::scene::{EditorPreview, EditorPreviewKind, Scene};
 use crate::static_model_asset::StaticModelAsset;
 use crate::user_interface::{UiAssets, uistyle};
 
@@ -56,6 +56,7 @@ pub struct LevelEditor {
     pub mob_distribute_count: f32,
     pub selected_item: ItemType,
     pub selected_npc: NpcKind,
+    pub preview_yaw_deg: f32,
 
     // Input / Hover
     pub mouse_down: bool,
@@ -95,6 +96,7 @@ impl Default for LevelEditor {
             mob_distribute_count: 20.0,
             selected_item: ItemType::HealthPotion,
             selected_npc: NpcKind::Lyra,
+            preview_yaw_deg: 0.0,
             mouse_down: false,
             ctrl_held: false,
             cursor_pos: [640.0, 360.0],
@@ -133,6 +135,31 @@ impl LevelEditor {
     pub fn set_status(&mut self, msg: &str) {
         self.status_msg = msg.to_string();
         self.status_timer = 3.5;
+    }
+
+    pub fn rotate_preview(&mut self, delta_deg: f32) {
+        self.preview_yaw_deg = (self.preview_yaw_deg + delta_deg).rem_euclid(360.0);
+        self.set_status(&format!("Rotação prévia: {:.0}°", self.preview_yaw_deg));
+    }
+
+    pub fn current_preview(&self) -> Option<EditorPreview> {
+        if !self.active || self.ctrl_held || self.tool == EditorTool::Terrain {
+            return None;
+        }
+        let pos = self.hover_hit?;
+        let (kind, scale) = match self.tool {
+            EditorTool::Terrain => return None,
+            EditorTool::Props => (EditorPreviewKind::Nature(self.selected_prop), self.prop_scale),
+            EditorTool::Enemies => (EditorPreviewKind::Enemy(self.selected_enemy), 1.0),
+            EditorTool::Items => (EditorPreviewKind::Item(self.selected_item), 1.0),
+            EditorTool::Npcs => (EditorPreviewKind::Npc(self.selected_npc), 1.0),
+        };
+        Some(EditorPreview {
+            kind,
+            position: pos,
+            yaw_rad: self.preview_yaw_deg.to_radians(),
+            scale,
+        })
     }
 
     fn next_rand(&mut self) -> f32 {
@@ -530,7 +557,7 @@ impl LevelEditor {
                         self.set_status(&format!("Removido: {}", removed.kind.display_name()));
                     }
                 } else {
-                    let yaw = self.next_rand() * std::f32::consts::TAU;
+                    let yaw = self.preview_yaw_deg.to_radians();
                     let mesh = if self.selected_prop.is_rock() {
                         StaticModelAsset::load_rel(self.selected_prop.asset_rel_path())
                     } else {
@@ -617,7 +644,7 @@ impl LevelEditor {
                             Some(ItemType::RangerArmor),
                         ),
                     };
-                    scene.enemies.push(EnemyObject::spawn(
+                    let mut enemy = EnemyObject::spawn(
                         EnemyConfig {
                             archetype: self.selected_enemy,
                             name,
@@ -639,7 +666,9 @@ impl LevelEditor {
                             spawn_pos: hit,
                         },
                         seed,
-                    ));
+                    );
+                    enemy.facing_yaw = self.preview_yaw_deg.to_radians();
+                    scene.enemies.push(enemy);
                     self.set_status(&format!("Spawn adicionado: {} [Nv.{}]", name, lvl));
                 }
             }
@@ -663,7 +692,9 @@ impl LevelEditor {
                         self.set_status("Item removido");
                     }
                 } else {
-                    scene.world_items.push(ItemObject::new(self.selected_item, hit));
+                    let mut it = ItemObject::new(self.selected_item, hit);
+                    it.rotation_y = self.preview_yaw_deg.to_radians();
+                    scene.world_items.push(it);
                     self.set_status(&format!("Item adicionado: {}", self.selected_item.name()));
                 }
             }
@@ -688,7 +719,7 @@ impl LevelEditor {
                         self.set_status("NPC removido");
                     }
                 } else {
-                    let yaw = self.next_rand() * std::f32::consts::TAU;
+                    let yaw = self.preview_yaw_deg.to_radians();
                     scene.npcs.push(NPCObject::spawn(
                         self.selected_npc,
                         hit,
@@ -1087,6 +1118,23 @@ impl LevelEditor {
                         ui_assets.draw_divider(ui, 292.0);
                         ui.add_space(4.0);
 
+                        if self.tool != EditorTool::Terrain {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                ui.label(
+                                    RichText::new(format!("Girar (R/Scroll): {:.0}°", self.preview_yaw_deg))
+                                        .size(11.0)
+                                        .color(uistyle::TEXT_MUTED),
+                                );
+                                for (lbl, d) in [("-90°", -90.0), ("-15°", -15.0), ("+15°", 15.0), ("+90°", 90.0)] {
+                                    if Self::styled_btn(ui, ui_assets, [38.0, 20.0], lbl, false) {
+                                        self.rotate_preview(d);
+                                    }
+                                }
+                            });
+                            ui.add_space(4.0);
+                        }
+
                         match self.tool {
                             EditorTool::Terrain => {
                                 ui.label(RichText::new("BRUSH (Ctrl = Rebaixar)").size(13.0).strong().color(uistyle::ACCENT));
@@ -1323,6 +1371,7 @@ impl LevelEditor {
                                 let items = [
                                     (ItemType::HealthPotion, [215, 68, 76]),
                                     (ItemType::IronSword, [178, 192, 214]),
+                                    (ItemType::StingSword, [155, 212, 255]),
                                     (ItemType::BattleAxe, [165, 128, 86]),
                                     (ItemType::RangerArmor, [68, 152, 86]),
                                     (ItemType::PeasantArmor, [148, 112, 74]),

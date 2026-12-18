@@ -99,7 +99,7 @@ impl StaticModelAsset {
 
     pub fn load_for_item(item: ItemType) -> Self {
         let filename = match item {
-            ItemType::IronSword => "iron_sword.evstmdl1",
+            ItemType::IronSword | ItemType::StingSword => "iron_sword.evstmdl1",
             ItemType::BattleAxe => "battle_axe.evstmdl1",
             ItemType::HealthPotion => "health_potion.evstmdl1",
             ItemType::RangerArmor => "ranger_armor.evstmdl1",
@@ -131,7 +131,7 @@ impl StaticModelAsset {
         let c = item.color_rgb();
 
         match item {
-            ItemType::IronSword => {
+            ItemType::IronSword | ItemType::StingSword => {
                 // Cabo + guarda + lâmina
                 push_box(&mut vertices, &mut indices, [0.0, 0.12, 0.0], [0.04, 0.14, 0.04], [0.35, 0.22, 0.12]);
                 push_box(&mut vertices, &mut indices, [0.0, 0.28, 0.0], [0.16, 0.03, 0.05], [0.75, 0.65, 0.25]);

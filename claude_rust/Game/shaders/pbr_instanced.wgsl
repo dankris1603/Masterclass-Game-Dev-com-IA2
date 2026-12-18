@@ -129,6 +129,10 @@ fn fresnel_schlick(cos_theta: f32, f0: vec3<f32>) -> vec3<f32> {
     return f0 + (vec3<f32>(1.0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
 }
 
+fn fresnel_schlick_roughness(cos_theta: f32, f0: vec3<f32>, roughness: f32) -> vec3<f32> {
+    return f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(clamp(1.0 - cos_theta, 0.0, 1.0), 5.0);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let albedo_s = textureSample(albedo_tex, pbr_sampler, in.uv);
@@ -139,20 +143,24 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
 
     let map_n = textureSample(normal_tex, pbr_sampler, in.uv).xyz * 2.0 - 1.0;
     let ng = normalize(in.world_normal);
-    let tg = normalize(in.world_tangent.xyz - ng * dot(ng, in.world_tangent.xyz));
-    let bg = cross(ng, tg) * in.world_tangent.w;
-    let n = normalize(tg * map_n.x + bg * map_n.y + ng * map_n.z);
+    let t_proj = in.world_tangent.xyz - ng * dot(ng, in.world_tangent.xyz);
+    var n = ng;
+    if (length(t_proj) > 1e-4) {
+        let tg = normalize(t_proj);
+        let bg = cross(ng, tg) * in.world_tangent.w;
+        n = normalize(tg * map_n.x + bg * map_n.y + ng * map_n.z);
+    }
 
     let arm = textureSample(arm_tex, pbr_sampler, in.uv);
     let ao = arm.r;
-    let roughness = clamp(arm.g, 0.05, 1.0);
+    let roughness = clamp(arm.g, 0.24, 1.0);
     let metallic = clamp(arm.b, 0.0, 1.0);
 
     let v = normalize(scene.camera_pos.xyz - in.world_pos);
     let l = normalize(-scene.light_dir.xyz);
     let h = normalize(v + l);
 
-    let ndotv = max(dot(n, v), 0.001);
+    let ndotv = max(dot(n, v), 0.05);
     let ndotl = max(dot(n, l), 0.0);
     let ndoth = max(dot(n, h), 0.0);
     let hdov = max(dot(h, v), 0.0);
@@ -162,12 +170,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let g = geometry_smith(ndotv, ndotl, roughness);
     let f = fresnel_schlick(hdov, f0);
 
-    let spec = (ndf * g * f) / max(4.0 * ndotv * ndotl, 0.001);
+    let spec = min((ndf * g * f) / max(4.0 * ndotv * ndotl, 0.08), vec3<f32>(0.65));
     let kd = (vec3<f32>(1.0) - f) * (1.0 - metallic);
 
-    let sun_radiance = vec3<f32>(2.4, 2.25, 2.0);
+    let sun_radiance = vec3<f32>(1.35, 1.28, 1.15);
     let shadow = sample_shadow(in.world_pos, ndotl);
-    var lo = (kd * albedo / PI + spec) * sun_radiance * ndotl * shadow;
+
+    // Quando Reflexos PBR estão desligados (scene.light_dir.w < 0.5),
+    // renderiza albedo puro + normal map + AO + sombra, sem especular/IBL lavando as cores.
+    if (scene.light_dir.w < 0.5) {
+        let hemi = n.y * 0.5 + 0.5;
+        let sky_amb = mix(vec3<f32>(0.24, 0.26, 0.28), vec3<f32>(0.38, 0.44, 0.52), hemi);
+        let sun_lit = vec3<f32>(1.20, 1.14, 1.02) * ndotl * shadow;
+        var lit_col = albedo * (sky_amb + sun_lit) * ao;
+        if ((in.flags & 1u) != 0u) {
+            let back_lit = pow(max(dot(v, -l), 0.0), 3.0) * 0.35;
+            lit_col += albedo * sun_radiance * back_lit * (0.4 + 0.6 * shadow);
+        }
+        return vec4<f32>(lit_col, 1.0);
+    }
+
+    var lo = (kd * albedo * 0.85 + spec) * sun_radiance * ndotl * shadow;
 
     // Translucidez suave para folhas (SSS aproximado)
     if ((in.flags & 1u) != 0u) {
@@ -175,11 +198,21 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         lo += albedo * sun_radiance * back_lit * (0.4 + 0.6 * shadow);
     }
 
-    // IBL aproximado (hemisférico + Fresnel de céu)
+    // IBL procedural com fresnel_schlick_roughness (sem lavar cores em ângulos rasantes)
     let hemi = n.y * 0.5 + 0.5;
-    let sky_amb = mix(vec3<f32>(0.18, 0.20, 0.24), vec3<f32>(0.38, 0.44, 0.54), hemi);
-    let f_env = fresnel_schlick(ndotv, f0);
-    let ambient = (kd * albedo * sky_amb + f_env * sky_amb * (1.0 - roughness * 0.65)) * ao;
+    let sky_amb = mix(vec3<f32>(0.20, 0.22, 0.24), vec3<f32>(0.34, 0.40, 0.50), hemi);
+    let r_dir = reflect(-v, n);
+    let r_up = clamp(r_dir.y * 0.5 + 0.5, 0.0, 1.0);
+    let env_sky = mix(vec3<f32>(0.14, 0.18, 0.12), vec3<f32>(0.30, 0.44, 0.64), r_up);
+    let sun_refl_pow = mix(48.0, 6.0, roughness);
+    let sun_refl = pow(max(dot(r_dir, l), 0.0), sun_refl_pow) * (1.0 - roughness * 0.75) * (0.35 + 0.65 * shadow);
+    let env_refl = (env_sky + sun_radiance * sun_refl * 0.22) * mix(vec3<f32>(1.0), albedo, metallic);
+    let f_env = fresnel_schlick_roughness(ndotv, f0, roughness);
+    let metal_tint = albedo * (0.28 * metallic * (0.35 + 0.65 * ndotl));
+    let ambient = (kd * albedo * sky_amb + f_env * env_refl * (1.0 - roughness * 0.65) + metal_tint) * ao;
 
-    return vec4<f32>(ambient + lo, 1.0);
+    // Soft-clip para preservar detalhes da textura nos highlights sem estourar para branco
+    let final_col = ambient + lo;
+    let mapped = final_col / (vec3<f32>(1.0) + max(final_col - vec3<f32>(0.35), vec3<f32>(0.0)) * 0.85);
+    return vec4<f32>(mapped, 1.0);
 }

@@ -416,6 +416,10 @@ impl DevToolsState {
                     &mut self.opt_config.grass_compute,
                     "Grama Procedural (Compute + Dither)",
                 );
+                ui.checkbox(
+                    &mut self.opt_config.pbr_reflections,
+                    "Reflexos PBR (Especular + IBL)",
+                );
                 ui.add(
                     egui::Slider::new(&mut self.opt_config.wind_speed, 0.0..=3.0)
                         .text("Velocidade do Vento"),

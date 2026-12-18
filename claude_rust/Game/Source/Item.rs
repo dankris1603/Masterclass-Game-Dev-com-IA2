@@ -10,6 +10,7 @@ pub enum ItemCategory {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ItemType {
     IronSword,
+    StingSword,
     BattleAxe,
     HealthPotion,
     RangerArmor,
@@ -20,6 +21,7 @@ impl ItemType {
     pub fn name(self) -> &'static str {
         match self {
             ItemType::IronSword => "Espada de Ferro",
+            ItemType::StingSword => "Espada Sting",
             ItemType::BattleAxe => "Machado de Batalha",
             ItemType::HealthPotion => "Poção de Vida",
             ItemType::RangerArmor => "Armadura Ranger",
@@ -29,7 +31,7 @@ impl ItemType {
 
     pub fn category(self) -> ItemCategory {
         match self {
-            ItemType::IronSword | ItemType::BattleAxe => ItemCategory::Weapon,
+            ItemType::IronSword | ItemType::StingSword | ItemType::BattleAxe => ItemCategory::Weapon,
             ItemType::HealthPotion => ItemCategory::Consumable,
             ItemType::RangerArmor | ItemType::PeasantArmor => ItemCategory::Armor,
         }
@@ -38,6 +40,7 @@ impl ItemType {
     pub fn attack_bonus(self) -> f32 {
         match self {
             ItemType::IronSword => 15.0,
+            ItemType::StingSword => 28.0,
             ItemType::BattleAxe => 22.0,
             _ => 0.0,
         }
@@ -54,6 +57,7 @@ impl ItemType {
     pub fn color_rgb(self) -> [f32; 3] {
         match self {
             ItemType::IronSword => [0.78, 0.82, 0.90],
+            ItemType::StingSword => [0.68, 0.86, 1.00],
             ItemType::BattleAxe => [0.65, 0.45, 0.28],
             ItemType::HealthPotion => [0.90, 0.18, 0.24],
             ItemType::RangerArmor => [0.22, 0.56, 0.30],

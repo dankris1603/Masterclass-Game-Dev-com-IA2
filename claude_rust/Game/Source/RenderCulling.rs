@@ -40,6 +40,7 @@ pub struct OptConfig {
     pub billboard_dist: f32,
     pub mipmaps: bool,
     pub wind_speed: f32,
+    pub pbr_reflections: bool,
 }
 
 impl Default for OptConfig {
@@ -59,6 +60,7 @@ impl Default for OptConfig {
             billboard_dist: 52.0,
             mipmaps: true,
             wind_speed: 1.0,
+            pbr_reflections: false,
         }
     }
 }

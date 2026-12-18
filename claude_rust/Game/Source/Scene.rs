@@ -46,6 +46,24 @@ impl Default for InputState {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum EditorPreviewKind {
+    Pbr(usize),
+    Nature(NatureKind),
+    Village(usize),
+    Item(ItemType),
+    Enemy(EnemyArchetype),
+    Npc(NpcKind),
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EditorPreview {
+    pub kind: EditorPreviewKind,
+    pub position: Vec3,
+    pub yaw_rad: f32,
+    pub scale: f32,
+}
+
 pub struct Scene {
     pub physics: PhysicsWorld,
     pub camera: Camera,
@@ -75,6 +93,7 @@ pub struct Scene {
     pub right_hand_local: Option<Mat4>,
     pub enemy_assets: [Option<CharacterAsset>; 5],
     pub enemy_clips: [Option<EnemyClipSet>; 5],
+    pub editor_preview: Option<EditorPreview>,
     clip_idle: Option<usize>,
     female_clip_idle: Option<usize>,
     clip_walk: Option<usize>,
@@ -220,6 +239,7 @@ impl Scene {
             right_hand_local: None,
             enemy_assets,
             enemy_clips,
+            editor_preview: None,
             clip_idle,
             female_clip_idle,
             clip_walk,

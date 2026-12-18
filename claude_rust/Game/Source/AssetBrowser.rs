@@ -14,7 +14,7 @@ use crate::game_objects::npc_object::{NPCObject, NpcKind};
 use crate::item::ItemType;
 use crate::level_editor::{EditorTool, LevelEditor};
 use crate::pbr_model_asset::{PbrModelAsset, PbrTextureSet};
-use crate::scene::Scene;
+use crate::scene::{EditorPreview, EditorPreviewKind, Scene};
 use crate::static_model_asset::StaticModelAsset;
 use crate::textured_model_asset::{TexturedModelAsset, VillageTextureArray};
 use crate::user_interface::{UiAssets, uistyle};
@@ -230,6 +230,27 @@ impl AssetBrowser {
         self.set_status(&format!("Rotação Vila: {:.0}°", self.building_yaw_deg));
     }
 
+    pub fn current_preview(&self) -> Option<EditorPreview> {
+        if !self.open || self.ctrl_held {
+            return None;
+        }
+        let pos = self.hover_hit?;
+        let kind = match self.selected {
+            AssetEntry::Pbr(idx) => EditorPreviewKind::Pbr(idx),
+            AssetEntry::Nature(k) => EditorPreviewKind::Nature(k),
+            AssetEntry::Village(idx) => EditorPreviewKind::Village(idx),
+            AssetEntry::Item(it) => EditorPreviewKind::Item(it),
+            AssetEntry::Enemy(arch) => EditorPreviewKind::Enemy(arch),
+            AssetEntry::Npc(n) => EditorPreviewKind::Npc(n),
+        };
+        Some(EditorPreview {
+            kind,
+            position: pos,
+            yaw_rad: self.building_yaw_deg.to_radians(),
+            scale: self.spawn_scale,
+        })
+    }
+
     pub fn update(&mut self, dt: f32) {
         if self.status_timer > 0.0 {
             self.status_timer = (self.status_timer - dt).max(0.0);
@@ -292,6 +313,7 @@ impl AssetBrowser {
         for it in [
             ItemType::HealthPotion,
             ItemType::IronSword,
+            ItemType::StingSword,
             ItemType::BattleAxe,
             ItemType::RangerArmor,
             ItemType::PeasantArmor,
@@ -479,7 +501,7 @@ impl AssetBrowser {
                 }
             }
             AssetEntry::Nature(kind) => {
-                let yaw = self.next_rand() * std::f32::consts::TAU;
+                let yaw = self.building_yaw_deg.to_radians();
                 let mesh = if kind.is_rock() {
                     StaticModelAsset::load_rel(kind.asset_rel_path())
                 } else {
@@ -1296,8 +1318,23 @@ fn extract_entry_mesh(entry: AssetEntry, scene: &Scene) -> Option<MeshPreviewDat
             }
         }
         AssetEntry::Item(item) => {
-            let model = StaticModelAsset::load_for_item(item);
-            collect_static_mesh(&model, Vec3::ONE, &mut verts, &mut indices);
+            if item == ItemType::StingSword {
+                if let Some(idx) = scene.pbr_catalog.iter().position(|m| m.slug == "sting_sword") {
+                    if let Some(model) = scene.pbr_models.get(idx) {
+                        collect_pbr_mesh(model, &mut verts, &mut indices);
+                        let rot = Mat3::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                        for v in &mut verts {
+                            v.pos = rot * v.pos;
+                            v.normal = (rot * v.normal).normalize_or_zero();
+                        }
+                        tex_kind = PreviewTexKind::Pbr(idx);
+                    }
+                }
+            }
+            if verts.is_empty() {
+                let model = StaticModelAsset::load_for_item(item);
+                collect_static_mesh(&model, Vec3::ONE, &mut verts, &mut indices);
+            }
         }
         AssetEntry::Enemy(arch) => {
             let idx = arch.index();

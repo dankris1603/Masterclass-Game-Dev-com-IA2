@@ -2684,7 +2684,7 @@ impl Renderer {
 
     fn item_mesh_index(item: ItemType) -> usize {
         match item {
-            ItemType::IronSword => 0,
+            ItemType::IronSword | ItemType::StingSword => 0,
             ItemType::BattleAxe => 1,
             ItemType::HealthPotion => 2,
             ItemType::RangerArmor => 3,
@@ -2935,6 +2935,12 @@ impl Renderer {
         let cull_dist_sq = opt.cull_dist * opt.cull_dist;
         let prop_cull_dist_sq = opt.prop_cull_dist * opt.prop_cull_dist;
         let mob_cull_dist_sq = opt.mob_cull_dist * opt.mob_cull_dist;
+        let sting_pbr_idx = scene
+            .pbr_catalog
+            .iter()
+            .position(|m| m.slug == "sting_sword")
+            .filter(|&i| i < self.pbr_meshes.len());
+        let mut sting_pbr_mats: Vec<Mat4> = Vec::new();
         for item in &scene.world_items {
             if opt.distance_culling && item.position.distance_squared(cam_pos) > cull_dist_sq {
                 continue;
@@ -2942,19 +2948,39 @@ impl Renderer {
             if opt.frustum_culling && !cam_frustum.intersects_sphere(item.position + Vec3::Y * 0.5, 1.2) {
                 continue;
             }
+            if item.item_type == ItemType::StingSword {
+                if sting_pbr_idx.is_some() {
+                    sting_pbr_mats.push(item.model_matrix());
+                    continue;
+                }
+            }
             if item_draws.len() < MAX_ITEM_DRAWS {
                 item_draws.push((Self::item_mesh_index(item.item_type), item.model_matrix()));
             }
         }
-        let items_visible = item_draws.len();
+        let items_visible = item_draws.len() + sting_pbr_mats.len();
         if let Some(weapon) = scene.player.inventory.equipped_weapon {
-            if item_draws.len() < MAX_ITEM_DRAWS {
-                item_draws.push((
-                    Self::item_mesh_index(weapon),
-                    scene
-                        .player
-                        .weapon_model_matrix(&scene.physics, scene.right_hand_local),
-                ));
+            let weapon_mat = scene
+                .player
+                .weapon_model_matrix(&scene.physics, scene.right_hand_local);
+            if weapon == ItemType::StingSword && sting_pbr_idx.is_some() {
+                sting_pbr_mats.push(weapon_mat * crate::game_objects::item_object::ItemObject::sting_hand_local_matrix());
+            } else if item_draws.len() < MAX_ITEM_DRAWS {
+                item_draws.push((Self::item_mesh_index(weapon), weapon_mat));
+            }
+        }
+        if let Some(preview) = scene.editor_preview {
+            if let crate::scene::EditorPreviewKind::Item(item) = preview.kind {
+                if item == ItemType::StingSword && sting_pbr_idx.is_some() {
+                    let m = Mat4::from_translation(preview.position + Vec3::new(0.0, 0.72, 0.0))
+                        * Mat4::from_rotation_y(-preview.yaw_rad)
+                        * Mat4::from_rotation_x(std::f32::consts::FRAC_PI_2);
+                    sting_pbr_mats.push(m);
+                } else if item_draws.len() < MAX_ITEM_DRAWS {
+                    let m = Mat4::from_translation(preview.position + Vec3::new(0.0, 0.15, 0.0))
+                        * Mat4::from_rotation_y(preview.yaw_rad);
+                    item_draws.push((Self::item_mesh_index(item), m));
+                }
             }
         }
         // Marcadores 3D (!) flutuando sobre os NPCs com quest disponível ou pronta para entrega
@@ -3042,6 +3068,32 @@ impl Renderer {
             }
             if in_shadow {
                 shadow_temp.push((arch_idx, inst));
+            }
+        }
+        if let Some(preview) = scene.editor_preview {
+            if let crate::scene::EditorPreviewKind::Enemy(arch) = preview.kind {
+                let arch_idx = arch.index();
+                let bone_count = scene.enemy_assets[arch_idx]
+                    .as_ref()
+                    .map(|a| a.bones.len().clamp(1, MAX_BONES))
+                    .unwrap_or(MAX_BONES);
+                let bone_base = self.enemy_bones_scratch.len() as u32;
+                let id_mat = Mat4::IDENTITY.to_cols_array_2d();
+                for _ in 0..bone_count {
+                    self.enemy_bones_scratch.push(id_mat);
+                }
+                let model = Mat4::from_translation(preview.position + Vec3::Y * arch.y_offset())
+                    * Mat4::from_rotation_y(preview.yaw_rad + arch.yaw_offset())
+                    * Mat4::from_scale(Vec3::splat(arch.scale()));
+                main_temp.push((
+                    arch_idx,
+                    SkinnedInstanceRaw {
+                        model: model.to_cols_array_2d(),
+                        bone_base,
+                        _pad: [0; 3],
+                    },
+                ));
+                main_temp.sort_unstable_by_key(|&(a, _)| a);
             }
         }
 
@@ -3149,6 +3201,33 @@ impl Renderer {
             );
             npc_draws.push((npc.kind as u8, bone_slot, model_slot, npc.pos, in_cam));
         }
+        if let Some(preview) = scene.editor_preview {
+            if let crate::scene::EditorPreviewKind::Npc(kind) = preview.kind {
+                if next_skinned_slot < MAX_SKINNED_DRAWS {
+                    let bone_slot = next_skinned_slot as u32;
+                    let model_slot = (2 + MAX_ITEM_DRAWS + next_skinned_slot - 1) as u32;
+                    let is_female = matches!(kind as u8, 0 | 1 | 3);
+                    let b_count = if is_female { female_bone_count } else { player_bone_count };
+                    let id_bones = vec![Mat4::IDENTITY.to_cols_array_2d(); b_count];
+                    self.queue.write_buffer(
+                        &self.bones_uniform_buffer,
+                        (bone_slot as usize * BONE_STRIDE) as u64,
+                        bytemuck::cast_slice(&id_bones),
+                    );
+                    let n_model = ModelUniform {
+                        model: (Mat4::from_translation(preview.position)
+                            * Mat4::from_rotation_y(preview.yaw_rad + std::f32::consts::PI))
+                            .to_cols_array_2d(),
+                    };
+                    self.queue.write_buffer(
+                        &self.dynamic_model_buffer,
+                        (model_slot as usize * MODEL_STRIDE) as u64,
+                        bytemuck::bytes_of(&n_model),
+                    );
+                    npc_draws.push((kind as u8, bone_slot, model_slot, preview.position, true));
+                }
+            }
+        }
 
         // Cascatas de sombra (3 cascatas se ativo, ou 1 cascata global de 55m se desativado)
         let cascade_matrices = if opt.shadow_cascades {
@@ -3226,6 +3305,30 @@ impl Renderer {
                 );
                 main_nature_individual.push((kind_idx, model_slot));
                 self.main_nature_scratch.push((kind_idx, nat.model_matrix));
+            }
+        }
+        if let Some(preview) = scene.editor_preview {
+            if let crate::scene::EditorPreviewKind::Nature(kind) = preview.kind {
+                if self.main_nature_scratch.len() < MAX_NATURE_DRAWS {
+                    let kind_idx = kind.index();
+                    let m = Mat4::from_translation(preview.position)
+                        * Mat4::from_rotation_y(preview.yaw_rad)
+                        * Mat4::from_scale(Vec3::splat(preview.scale));
+                    if !opt.gpu_instancing {
+                        let idx = main_nature_individual.len();
+                        let model_slot = (2 + MAX_ITEM_DRAWS + MAX_SKINNED_DRAWS + idx) as u32;
+                        let n_model = ModelUniform {
+                            model: m.to_cols_array_2d(),
+                        };
+                        self.queue.write_buffer(
+                            &self.dynamic_model_buffer,
+                            (model_slot as usize * MODEL_STRIDE) as u64,
+                            bytemuck::bytes_of(&n_model),
+                        );
+                        main_nature_individual.push((kind_idx, model_slot));
+                    }
+                    self.main_nature_scratch.push((kind_idx, m));
+                }
             }
         }
         let nature_visible = self.main_nature_scratch.len();
@@ -3358,6 +3461,16 @@ impl Renderer {
             }
             self.main_building_scratch.push((b.model_index, m));
         }
+        if let Some(preview) = scene.editor_preview {
+            if let crate::scene::EditorPreviewKind::Village(idx) = preview.kind {
+                if idx < self.village_meshes.len() && self.main_building_scratch.len() < MAX_BUILDING_DRAWS {
+                    let m = Mat4::from_translation(preview.position)
+                        * Mat4::from_rotation_y(preview.yaw_rad)
+                        * Mat4::from_scale(Vec3::splat(preview.scale));
+                    self.main_building_scratch.push((idx, m));
+                }
+            }
+        }
         let main_building_batches = if !self.main_building_scratch.is_empty() {
             let batches = Self::build_instanced_batches_into(
                 &mut self.main_building_scratch,
@@ -3428,6 +3541,24 @@ impl Renderer {
             }
             self.main_pbr_scratch.push((p.model_index, m));
         }
+        if let Some(s_idx) = sting_pbr_idx {
+            for &m in &sting_pbr_mats {
+                if self.main_pbr_scratch.len() >= MAX_PBR_DRAWS {
+                    break;
+                }
+                self.main_pbr_scratch.push((s_idx, m));
+            }
+        }
+        if let Some(preview) = scene.editor_preview {
+            if let crate::scene::EditorPreviewKind::Pbr(idx) = preview.kind {
+                if idx < self.pbr_meshes.len() && self.main_pbr_scratch.len() < MAX_PBR_DRAWS {
+                    let m = Mat4::from_translation(preview.position)
+                        * Mat4::from_rotation_y(preview.yaw_rad)
+                        * Mat4::from_scale(Vec3::splat(preview.scale));
+                    self.main_pbr_scratch.push((idx, m));
+                }
+            }
+        }
         let main_pbr_batches = if !self.main_pbr_scratch.is_empty() {
             let batches = Self::build_instanced_batches_into(
                 &mut self.main_pbr_scratch,
@@ -3462,6 +3593,14 @@ impl Renderer {
                     continue;
                 }
                 self.shadow_pbr_scratch.push((p.model_index, m));
+            }
+            if let Some(s_idx) = sting_pbr_idx {
+                for &m in &sting_pbr_mats {
+                    if self.shadow_pbr_scratch.len() >= MAX_PBR_DRAWS {
+                        break;
+                    }
+                    self.shadow_pbr_scratch.push((s_idx, m));
+                }
             }
             if !self.shadow_pbr_scratch.is_empty() {
                 let batches = Self::build_instanced_batches_into(
@@ -3627,7 +3766,12 @@ impl Renderer {
                 CASCADE_SPLITS[2],
                 if opt.shadow_cascades { 1.0 } else { 0.0 },
             ],
-            light_dir: [sun_direction.x, sun_direction.y, sun_direction.z, 0.0],
+            light_dir: [
+                sun_direction.x,
+                sun_direction.y,
+                sun_direction.z,
+                if opt.pbr_reflections { 1.0 } else { 0.0 },
+            ],
             camera_pos: [camera_pos.x, camera_pos.y, camera_pos.z, time_sec],
         };
         self.queue

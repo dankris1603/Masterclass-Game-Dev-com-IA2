@@ -1503,6 +1503,24 @@ def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
             ),
             None,
         ))
+    cottage_dir = assets_src / "cottage"
+    if (cottage_dir / "Cottage_FREE.fbx").exists():
+        specs.append((
+            "cottage",
+            "Cabana Medieval (PBR)",
+            "box",
+            cottage_dir / "Cottage_FREE.fbx",
+            12.0,
+            True,
+            cottage_dir / "Cottage_Dirt" / "Cottage_Dirt_Base_Color.png",
+            cottage_dir / "Cottage_Dirt" / "Cottage_Dirt_Normal.png",
+            (
+                cottage_dir / "Cottage_Dirt" / "Cottage_Dirt_AO.png",
+                cottage_dir / "Cottage_Dirt" / "Cottage_Dirt_Roughness.png",
+                cottage_dir / "Cottage_Dirt" / "Cottage_Dirt_Metallic.png",
+            ),
+            None,
+        ))
 
     cooked = 0
     catalog_lines = []

@@ -49,7 +49,7 @@ impl UiAssets {
 
     pub fn item_icon(&self, item: crate::item::ItemType) -> Option<&TextureHandle> {
         match item {
-            crate::item::ItemType::IronSword => self.icon_sword.as_ref(),
+            crate::item::ItemType::IronSword | crate::item::ItemType::StingSword => self.icon_sword.as_ref(),
             crate::item::ItemType::BattleAxe => self.icon_axe.as_ref(),
             crate::item::ItemType::HealthPotion => self.icon_potion.as_ref(),
             crate::item::ItemType::RangerArmor => self.icon_ranger_armor.as_ref(),
@@ -382,6 +382,7 @@ fn short_item_label(item: crate::item::ItemType, quantity: u32) -> String {
     }
     match item {
         crate::item::ItemType::IronSword => "Espada".to_string(),
+        crate::item::ItemType::StingSword => "Sting".to_string(),
         crate::item::ItemType::BattleAxe => "Machado".to_string(),
         crate::item::ItemType::HealthPotion => "Poção".to_string(),
         crate::item::ItemType::RangerArmor => "Ranger".to_string(),

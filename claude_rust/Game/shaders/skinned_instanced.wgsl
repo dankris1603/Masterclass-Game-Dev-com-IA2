@@ -138,8 +138,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let shadow = sample_shadow(in.world_pos, ndotl);
 
     let hemi = n.y * 0.5 + 0.5;
-    let ambient = mix(vec3<f32>(0.22, 0.24, 0.28), vec3<f32>(0.36, 0.40, 0.48), hemi);
-    let sun_color = vec3<f32>(1.25, 1.18, 1.05);
+    let ambient = mix(vec3<f32>(0.42, 0.43, 0.46), vec3<f32>(0.54, 0.56, 0.60), hemi);
+    let sun_color = vec3<f32>(0.58, 0.55, 0.50);
     let lit = ambient + sun_color * ndotl * shadow;
 
     return vec4<f32>(base_col * lit, 1.0);
