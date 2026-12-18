@@ -1521,6 +1521,20 @@ def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
             ),
             None,
         ))
+    tree59_dir = assets_src / "59-tree" / "Tree01"
+    if (tree59_dir / "tree01.fbx").exists():
+        specs.append((
+            "tree_59_01",
+            "Arvore Realista 59 (PBR)",
+            "trunk",
+            tree59_dir / "tree01.fbx",
+            8.5,
+            False,
+            None,
+            None,
+            None,
+            None,
+        ))
 
     cooked = 0
     catalog_lines = []
@@ -1534,46 +1548,78 @@ def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
             src_mtime = max(src_mtime, diff_p.stat().st_mtime)
 
         if not tex_dst.exists() or tex_dst.stat().st_mtime < src_mtime:
-            # 1) Albedo
-            if diff_p and diff_p.exists():
-                with Image.open(diff_p) as im:
-                    albedo_bytes = im.convert("RGBA").resize((tex_size, tex_size), Image.Resampling.LANCZOS).tobytes()
-            else:
-                albedo_bytes = bytes((200, 200, 200, 255)) * (tex_size * tex_size)
+            if slug == "tree_59_01":
+                # Atlas 2-em-1 com as texturas reais extraídas do tree01.blend:
+                # esquerda = corteccia_scura.jpg, direita = foglia_verde_scuro.jpg
+                tdir = assets_src / "59-tree" / "Tree01" / "textures"
+                bark_p = tdir / "corteccia_scura.jpg"
+                leaf_p = tdir / "foglia_verde_scuro.jpg"
+                half_w = tex_size // 2
+                alb_img = Image.new("RGBA", (tex_size, tex_size), (60, 70, 50, 255))
+                if bark_p.exists():
+                    with Image.open(bark_p) as im:
+                        alb_img.paste(im.convert("RGBA").resize((half_w, tex_size), Image.Resampling.LANCZOS), (0, 0))
+                if leaf_p.exists():
+                    with Image.open(leaf_p) as im:
+                        leaf_rgba = np.array(im.convert("RGBA").resize((half_w, tex_size), Image.Resampling.LANCZOS), copy=True)
+                        # Remove os 4 cantos arredondados brancos do JPEG original e suaviza brilho das nervuras
+                        bright_mask = (leaf_rgba[:, :, 0] > 155) & (leaf_rgba[:, :, 1] > 155) & (leaf_rgba[:, :, 2] > 155)
+                        leaf_rgba[bright_mask, 0] = 36
+                        leaf_rgba[bright_mask, 1] = 58
+                        leaf_rgba[bright_mask, 2] = 30
+                        leaf_rgba[:, :, :3] = (leaf_rgba[:, :, :3].astype(np.float32) * 0.80).clip(0, 255).astype(np.uint8)
+                        alb_img.paste(Image.fromarray(leaf_rgba, "RGBA"), (half_w, 0))
+                albedo_bytes = alb_img.tobytes()
+                normal_bytes = _height_to_normal_rgba(alb_img.convert("L"), tex_size, 0.9)
 
-            # 2) Normal
-            if norm_p and norm_p.exists():
-                with Image.open(norm_p) as im:
-                    normal_bytes = im.convert("RGBA").resize((tex_size, tex_size), Image.Resampling.LANCZOS).tobytes()
-            elif disp_p and disp_p.exists():
-                with Image.open(disp_p) as im:
-                    normal_bytes = _height_to_normal_rgba(im, tex_size, 3.2)
-            else:
-                normal_bytes = bytes((128, 128, 255, 255)) * (tex_size * tex_size)
-
-            # 3) ARM (R=AO, G=Roughness, B=Metallic)
-            if isinstance(arm_spec, tuple):
-                ao_p, rough_p, met_p = arm_spec
                 arm_arr = np.full((tex_size, tex_size, 4), 255, dtype=np.uint8)
-                if ao_p and ao_p.exists():
-                    with Image.open(ao_p) as im:
-                        arm_arr[:, :, 0] = np.asarray(im.convert("L").resize((tex_size, tex_size), Image.Resampling.LANCZOS))
-                if rough_p and rough_p.exists():
-                    with Image.open(rough_p) as im:
-                        arm_arr[:, :, 1] = np.asarray(im.convert("L").resize((tex_size, tex_size), Image.Resampling.LANCZOS))
-                else:
-                    arm_arr[:, :, 1] = 180
-                if met_p and met_p.exists():
-                    with Image.open(met_p) as im:
-                        arm_arr[:, :, 2] = np.asarray(im.convert("L").resize((tex_size, tex_size), Image.Resampling.LANCZOS))
-                else:
-                    arm_arr[:, :, 2] = 0
+                arm_arr[:, :half_w, 0] = 225
+                arm_arr[:, :half_w, 1] = 225
+                arm_arr[:, half_w:, 0] = 240
+                arm_arr[:, half_w:, 1] = 190
+                arm_arr[:, :, 2] = 0
                 arm_bytes = arm_arr.tobytes()
-            elif arm_spec and arm_spec.exists():
-                with Image.open(arm_spec) as im:
-                    arm_bytes = im.convert("RGBA").resize((tex_size, tex_size), Image.Resampling.LANCZOS).tobytes()
             else:
-                arm_bytes = bytes((255, 190, 0, 255)) * (tex_size * tex_size)
+                # 1) Albedo
+                if diff_p and diff_p.exists():
+                    with Image.open(diff_p) as im:
+                        albedo_bytes = im.convert("RGBA").resize((tex_size, tex_size), Image.Resampling.LANCZOS).tobytes()
+                else:
+                    albedo_bytes = bytes((200, 200, 200, 255)) * (tex_size * tex_size)
+
+                # 2) Normal
+                if norm_p and norm_p.exists():
+                    with Image.open(norm_p) as im:
+                        normal_bytes = im.convert("RGBA").resize((tex_size, tex_size), Image.Resampling.LANCZOS).tobytes()
+                elif disp_p and disp_p.exists():
+                    with Image.open(disp_p) as im:
+                        normal_bytes = _height_to_normal_rgba(im, tex_size, 3.2)
+                else:
+                    normal_bytes = bytes((128, 128, 255, 255)) * (tex_size * tex_size)
+
+                # 3) ARM (R=AO, G=Roughness, B=Metallic)
+                if isinstance(arm_spec, tuple):
+                    ao_p, rough_p, met_p = arm_spec
+                    arm_arr = np.full((tex_size, tex_size, 4), 255, dtype=np.uint8)
+                    if ao_p and ao_p.exists():
+                        with Image.open(ao_p) as im:
+                            arm_arr[:, :, 0] = np.asarray(im.convert("L").resize((tex_size, tex_size), Image.Resampling.LANCZOS))
+                    if rough_p and rough_p.exists():
+                        with Image.open(rough_p) as im:
+                            arm_arr[:, :, 1] = np.asarray(im.convert("L").resize((tex_size, tex_size), Image.Resampling.LANCZOS))
+                    else:
+                        arm_arr[:, :, 1] = 180
+                    if met_p and met_p.exists():
+                        with Image.open(met_p) as im:
+                            arm_arr[:, :, 2] = np.asarray(im.convert("L").resize((tex_size, tex_size), Image.Resampling.LANCZOS))
+                    else:
+                        arm_arr[:, :, 2] = 0
+                    arm_bytes = arm_arr.tobytes()
+                elif arm_spec and arm_spec.exists():
+                    with Image.open(arm_spec) as im:
+                        arm_bytes = im.convert("RGBA").resize((tex_size, tex_size), Image.Resampling.LANCZOS).tobytes()
+                else:
+                    arm_bytes = bytes((255, 190, 0, 255)) * (tex_size * tex_size)
 
             tbuf = bytearray()
             tbuf.extend(b"EVPBRT01")
@@ -1616,16 +1662,23 @@ def cook_pbr(assets_src: Path, out_dir: Path, cooker_mtime: float) -> int:
                 mat_idx = getattr(mesh, "material_index", -1)
                 mat = scene.materials[mat_idx] if 0 <= mat_idx < len(getattr(scene, "materials", [])) else {}
                 mat_name = str(mat.get("NAME", "")).lower() if isinstance(mat, dict) else ""
-                is_leaf = 1 if ("leaf" in mat_name or "leaves" in mat_name) else 0
+                if slug == "tree_59_01":
+                    is_leaf = 1 if ("material.001" in mat_name or mat_idx == 1) else 0
+                    if is_leaf:
+                        uvs[:, 0] = (uvs[:, 0] % 1.0) * 0.46 + 0.53
+                    else:
+                        uvs[:, 0] = (uvs[:, 0] % 1.0) * 0.46 + 0.01
+                else:
+                    is_leaf = 1 if ("leaf" in mat_name or "leaves" in mat_name) else 0
                 fl = np.full(v_cnt, is_leaf, dtype=np.uint32)
 
                 idx_arr = np.asarray(mesh.indices, dtype=np.uint32).flatten()
                 if v_cnt > 120_000 and len(idx_arr) >= 3:
-                    grid_res = 68.0
+                    grid_res = 185.0 if slug == "tree_59_01" else 68.0
                     bmin = pos.min(axis=0)
                     bspan = np.maximum(pos.max(axis=0) - bmin, 1e-4)
                     cell = np.clip(np.floor((pos - bmin) / bspan * grid_res).astype(np.int64), 0, int(grid_res))
-                    cell_keys = cell[:, 0] * 10000 + cell[:, 1] * 100 + cell[:, 2]
+                    cell_keys = cell[:, 0] * 1_000_000 + cell[:, 1] * 1_000 + cell[:, 2]
                     _, first_idx, inv_map = np.unique(cell_keys, return_index=True, return_inverse=True)
                     pos, norm, uvs, fl = pos[first_idx], norm[first_idx], uvs[first_idx], fl[first_idx]
                     v_cnt = len(pos)
